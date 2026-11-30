@@ -250,14 +250,22 @@ def run(root, main_hid, guest_hid, builtin_deck=False):
         delivery = load('delivery', lib / 'native-output-delivery.py')
         import pwd
         owners = dict(left=pwd.getpwnam(tx['main_user']).pw_uid, right=pwd.getpwnam(tx['guest_user']).pw_uid)
-        if len(set(owners.values())) != 2 or any(uid < 1000 for uid in owners.values()):
-            raise ValueError('two ordinary separate owners required')
+        # QuadPlex (experimental): the accounts of side3 and side4 own controllers too.
+        quad_users = tx.get('quad_users') or []
+        if quad_users:
+            if len(quad_users) != 2:
+                raise ValueError('QuadPlex takes two extra accounts')
+            owners.update(side3=pwd.getpwnam(quad_users[0]).pw_uid, side4=pwd.getpwnam(quad_users[1]).pw_uid)
+        if len(set(owners.values())) != len(owners) or any(uid < 1000 for uid in owners.values()):
+            raise ValueError('%s ordinary separate owners required' % ('four' if quad_users else 'two'))
         # The relays take root's synthetic controls only in a session that was started with test hooks (TRL-09).
         tx.update(native_external_only=True, native_builtin_deck=bool(builtin_deck),
                   native_test_controls=bool(tx.get('native_test_controls') or tx.get('test_hooks')),
                   steam_input_owners=owners,
                   native_capture_router_unit='dosplex-native-capture-' + tx['id'] + '.service',
-                  native_output_unit='dosplex-native-output-' + tx['id'] + '.service', native_extra_controllers={})
+                  native_output_unit='dosplex-native-output-' + tx['id'] + '.service',
+                  native_receiver_watch_unit='dosplex-native-receiver-watch-' + tx['id'] + '.service',
+                  native_extra_controllers={})
         roles = [(side, hid, role) for side, hid, role in
                  zip(('left', 'right'), (main_hid, guest_hid), ('main', 'guest')) if hid is not None]
         for (side, hid, role), (interface, key) in zip(roles, inspected):
@@ -354,6 +362,9 @@ def run(root, main_hid, guest_hid, builtin_deck=False):
         tx = json.loads((root / 'transaction.json').read_text())
         tx['presentation'] = trial.present_window(tx['main_user'], set())
         save()
+        # A receiver plugged in from now on is enrolled by this unit. It starts last: it takes the recovery lock this
+        # bootstrap still holds for every enrolment, and a lock it finds held only makes it wait.
+        start(tx['native_receiver_watch_unit'], 'native-receiver-watch.py', ['--root', str(root)], SERVICE_RESTART)
         print(json.dumps(dict(started=True, root=str(root), hardware_acceptance=False,
                               unassigned_slots=unassigned)))
         return dict(unassigned=unassigned)

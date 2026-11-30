@@ -13,7 +13,8 @@ What the nodes of one pad go through:
   discovery   sysfs: every hidraw and input (event, js) node is anchored to its HID device (Bluetooth or USB) or, for a driver
               that has no HID device (xpad), to its USB device. The nodes of one anchor are one pad, with its touchpad and
               motion sub-devices. A group counts as a pad when it is a known family (Sony, Microsoft, Nintendo ids below) or has
-              an evdev node with EV_ABS and BTN_GAMEPAD. Valve (28de) devices and DosPlex's own virtual pads never count.
+              an evdev node with EV_ABS and BTN_GAMEPAD. Valve (28de) devices and DosPlex's own virtual pads never count,
+              with one exception: a Steam Controller that is connected over Bluetooth (0005:28DE:1303), see below.
   identity    sha256 of [vendor, product, uniq] when the device has a uniq (the Bluetooth address, which a DualSense and a DS4
               report over USB as well, so one pad keeps its side across both); else [bus, vendor, product, phys].
   host        a runtime udev rule keeps the nodes of the known families root-only and out of uaccess/seat (and out of libinput,
@@ -30,6 +31,14 @@ What the nodes of one pad go through:
 A pad that has no saved owner belongs to Main (ADR-014, amended 2026-11-16); the user can release it or give it to Guest, and
 that is kept by stable id, with the pad's number, in the controller directory (/var/lib/dosplex/controllers, outside the trial)
 that the Devices tab and `dosplex control devices/assign` read.
+
+A Steam Controller over Bluetooth (0005:28DE:1303) is carried here as well, because nothing else carries it: the relays take
+the receiver's slots and the Deck's own controls only. The kernel's hid-steam makes two HID devices of it: the controller
+itself, with its keyboard-and-mouse ("lizard") node and, while nobody has the other one open, a gamepad and a sensor node; and
+a second one that has the hidraw node Steam uses. They are one pad here (merge_steam_bluetooth). Only the hidraw node is
+delivered: Steam needs nothing else, and the evdev nodes come and go with every open of the hidraw node, which would make
+the pad look like a new one each time. The evdev nodes are kept root-only on the host (Pad.guarded). Its reports are not
+filtered, so it opens the menu the way the other pads here do, read from the hidraw node (SteamHidrawSource).
 
 Experimental: a pad that belongs to Main or Guest can open and drive its player's menu (the same chord as every controller).
 Nothing filters these pads, so the chord also reaches the game, and so would every press made in the menu. The side is
@@ -64,6 +73,8 @@ BUS_USB, BUS_BLUETOOTH = 0x0003, 0x0005
 EV_KEY, EV_ABS = 0x01, 0x03
 BTN_GAMEPAD = 0x130          # BTN_SOUTH
 VALVE = 0x28de
+VALVE_BLUETOOTH = {0x1303}            # the Steam Controller over Bluetooth: the one Valve device that is carried as a pad
+STEAM_CONTROLLER_NAME = 'Steam Controller'
 
 # vendor -> product ids of the pads that count without looking at evdev (nothing else of these vendors counts that way).
 FAMILIES = {
@@ -77,6 +88,11 @@ RULE_NAME = '73-dosplex-pads.rules'
 # The engineering Deck's test mouse and keyboard make it around creating their devices; that tool keeps a copy of this
 # path and text, and its test checks that they agree.
 TEST_SEAT_FILE = '/run/dosplex-test-input-seat'
+# Which side each pad with its own sound card belongs to: {USB device (a sysfs path without /sys): side}, in the trial's
+# root. The audio router (dosplex-audio-router.py) reads it next to its audio-routes.json and lets that side's output
+# (and, when it has none, its microphone) follow the pad.
+PAD_SOUND_NAME = 'pad-sound.json'
+USB_DEVICE = re.compile(r'\d+-\d+(?:\.\d+)*')
 TEST_SEAT_TEXT = 'DOSPLEX_TEST_SEAT=1\n'
 HID_NAME = re.compile(r'[0-9A-Fa-f]{4}:[0-9A-Fa-f]{4}:[0-9A-Fa-f]{4}\.[0-9A-Fa-f]{4}')
 SUFFIXES = (' Touchpad', ' Motion Sensors', ' Accelerometer', ' Gyro')
@@ -148,6 +164,8 @@ class Pad:
     js: list
     gamepad: bool                     # an evdev node says gamepad (EV_ABS and BTN_GAMEPAD)
     family: bool                      # a known vendor/product
+    guarded: list = dataclasses.field(default_factory=list)   # nodes kept root-only on the host and never delivered
+    steam: bool = False               # a Steam Controller over Bluetooth: its menu input is read from the hidraw node
 
     @property
     def nodes(self):
@@ -165,6 +183,18 @@ class Pad:
         return dict(id=self.id, name=self.name, transport=self.transport, vendor='%04x' % self.vendor,
                     product='%04x' % self.product, uniq=self.uniq, nodes=[str(node) for node in self.nodes],
                     family=self.family, gamepad=self.gamepad)
+
+
+def usb_device_of(anchor, sys_root):
+    """The sysfs path (below sys_root, starting with /) of the USB device a pad hangs on, or None (Bluetooth, uhid).
+    A USB pad's sound card is another interface of the same device, which is how the two are matched."""
+    base = Path(sys_root).resolve()
+    for parent in (Path(anchor), *Path(anchor).parents):
+        if parent == base or base not in parent.parents:
+            return None
+        if USB_DEVICE.fullmatch(parent.name):
+            return '/' + str(parent.relative_to(base))
+    return None
 
 
 def pad_id(vendor, product, uniq, bus, phys):
@@ -237,12 +267,60 @@ def discover(sys_root=SYS, dev_root=DEV):
         if device not in item['inputs']:
             item['inputs'].append(device)
 
+    merge_steam_bluetooth(groups)
     pads = []
     for item in groups.values():
         pad = assemble(item)
         if pad is not None:
             pads.append(pad)
     return sorted(pads, key=lambda pad: pad.id)[:MAX_PADS]
+
+
+def steam_bluetooth(name):
+    """Whether a HID device's kernel name ('BBBB:VVVV:PPPP.NNNN') is a Steam Controller over Bluetooth."""
+    match = re.fullmatch(r'([0-9A-F]{4}):([0-9A-F]{4}):([0-9A-F]{4})\.[0-9A-F]{4}', name, re.I)
+    return bool(match) and (int(match.group(1), 16), int(match.group(2), 16)) == (BUS_BLUETOOTH, VALVE) \
+        and int(match.group(3), 16) in VALVE_BLUETOOTH
+
+
+def merge_steam_bluetooth(groups):
+    """Make one group of the two HID devices that hid-steam shows for one Steam Controller over Bluetooth.
+
+    The controller's own HID device has the evdev nodes; the second one, which the driver makes for Steam ("client", HID
+    group 0103 in its modalias), has the hidraw node and nothing else. They are siblings below BlueZ's uhid device, as are
+    the devices of every other Bluetooth pad, so they are paired by what they share. Seen on a Steam Machine (SteamOS
+    3.9.5): the second device has no HID_UNIQ, and HID_PHYS is the address of the machine's own radio, the same for every
+    controller; the name carries the controller's serial number ("Steam Ctrl (BT) FXA9961701969") and is the same on
+    both. So: the address when the second device has one, else the name, else (or among several of one name) the numbers:
+    the driver makes the second device right after it took the first. The controller's own device stays the anchor:
+    unbinding its driver removes both."""
+    found = []
+    for key, item in groups.items():
+        anchor = item['anchor']
+        if item['kind'] != 'hid' or not steam_bluetooth(anchor.name):
+            continue
+        info = uevent(anchor)
+        client = bool(re.search(r'g0103v', info.get('MODALIAS', ''), re.I)) or (not item['inputs'] and bool(item['hidraw']))
+        found.append(dict(key=key, item=item, client=client, number=int(anchor.name.rsplit('.', 1)[1], 16),
+                          uniq=info.get('HID_UNIQ', '').lower(), name=info.get('HID_NAME', '')))
+    own = [entry for entry in found if not entry['client']]
+    taken = set()
+
+    def nearest(entry, among):
+        return max((other for other in among if other['number'] < entry['number']), key=lambda other: other['number'],
+                   default=None)
+
+    for entry in sorted((entry for entry in found if entry['client']), key=lambda entry: entry['number']):
+        free = [other for other in own if other['key'] not in taken]
+        named = [other for other in free if entry['name'] and other['name'] == entry['name']]
+        partner = next((other for other in free if entry['uniq'] and other['uniq'] == entry['uniq']), None) \
+            or (named[0] if len(named) == 1 else nearest(entry, named)) or nearest(entry, free)
+        if partner is None:
+            continue                                  # (alone it is still a pad: its hidraw node is what Steam uses)
+        taken.add(partner['key'])
+        for part in ('hidraw', 'events', 'js', 'inputs'):
+            partner['item'][part].extend(entry['item'][part])
+        groups.pop(entry['key'])
 
 
 def assemble(item):
@@ -274,9 +352,10 @@ def assemble(item):
         elif name:
             names.append(name)
         uniq = uniq or read(device / 'uniq')
-    if vendor == VALVE:
+    steam = vendor == VALVE and kind == 'hid' and bus == BUS_BLUETOOTH and product in VALVE_BLUETOOTH
+    if vendor == VALVE and not steam:
         return None
-    family = product in FAMILIES.get(vendor, ()) and bus in (BUS_USB, BUS_BLUETOOTH)
+    family = steam or (product in FAMILIES.get(vendor, ()) and bus in (BUS_USB, BUS_BLUETOOTH))
     if not (family or gamepad):
         return None
     name = next((n for n in [*names, title] if n), 'Game controller')
@@ -285,6 +364,13 @@ def assemble(item):
     identity = pad_id(vendor, product, uniq, bus, phys)
     if identity is None or not (item['hidraw'] or item['events'] or item['js']):
         return None
+    if steam:
+        # Its evdev nodes come and go with every open of its hidraw node and its name with them: neither is part of the pad.
+        if not item['hidraw']:
+            return None
+        return Pad(id=identity, name=STEAM_CONTROLLER_NAME, bus=bus, vendor=vendor, product=product, uniq=uniq.lower(),
+                   anchor=str(anchor), kind=kind, hidraw=item['hidraw'], events=[], js=[], gamepad=gamepad, family=True,
+                   guarded=[*item['events'], *item['js']], steam=True)
     return Pad(id=identity, name=name[:120], bus=bus, vendor=vendor, product=product, uniq=uniq.lower(), anchor=str(anchor),
                kind=kind, hidraw=item['hidraw'], events=item['events'], js=item['js'], gamepad=gamepad, family=family)
 
@@ -300,13 +386,19 @@ def rule_text(owner='dosplex'):
     own pads alone, which are name and vendor matches that a Guest process could imitate. Bluetooth pads handed over through
     uhid are below /devices/virtual/misc/uhid and are not matched. The one exception is TEST_SEAT_FILE, which only root can make."""
     virtual = 'SUBSYSTEM=="input", DEVPATH=="/devices/virtual/input/*"'
+    lock = 'OWNER:="root", GROUP:="root", MODE:="0600", TAG-="uaccess", TAG-="seat"'
     lines = ['# Owned by ' + owner + '; removed by recovery (native-pads.py recover).',
              'ACTION=="remove", GOTO="dosplex_pads_end"',
              '%s, IMPORT{file}="%s"' % (virtual, TEST_SEAT_FILE),
-             '%s, ENV{DOSPLEX_TEST_SEAT}!="1", TAG-="uaccess", TAG-="seat", ENV{LIBINPUT_IGNORE_DEVICE}="1"' % virtual,
-             'SUBSYSTEM=="input", ATTRS{id/vendor}=="28de", GOTO="dosplex_pads_end"',
-             'SUBSYSTEM=="input", ATTRS{name}=="DosPlex routed*", GOTO="dosplex_pads_end"']
-    lock = 'OWNER:="root", GROUP:="root", MODE:="0600", TAG-="uaccess", TAG-="seat"'
+             '%s, ENV{DOSPLEX_TEST_SEAT}!="1", TAG-="uaccess", TAG-="seat", ENV{LIBINPUT_IGNORE_DEVICE}="1"' % virtual]
+    # A Steam Controller over Bluetooth, before the line that leaves Valve's other devices alone: its hidraw node is
+    # root-only until its player's side gets it, and its keyboard-and-mouse node is no pointer for the host.
+    steam = '|'.join('%04X:%04X:%04X.*' % (BUS_BLUETOOTH, VALVE, product) for product in sorted(VALVE_BLUETOOTH))
+    lines.append('SUBSYSTEM=="hidraw", KERNELS=="%s", %s' % (steam, lock))
+    lines.append('SUBSYSTEM=="input", KERNEL=="event[0-9]*|js[0-9]*", KERNELS=="%s", %s, ENV{LIBINPUT_IGNORE_DEVICE}="1"'
+                 % (steam, lock))
+    lines += ['SUBSYSTEM=="input", ATTRS{id/vendor}=="28de", GOTO="dosplex_pads_end"',
+              'SUBSYSTEM=="input", ATTRS{name}=="DosPlex routed*", GOTO="dosplex_pads_end"']
     for vendor, products in sorted(FAMILIES.items()):
         for bus in (BUS_BLUETOOTH, BUS_USB):
             patterns = '|'.join('%04X:%04X:%04X.*' % (bus, vendor, product) for product in sorted(products))
@@ -593,7 +685,35 @@ LEFT_GRACE_SECONDS = 0.3                   # the pads have to be gone this long 
 QUESTION_WAIT_SECONDS = 20.0               # how long a question in the menu is waited for (a move expires after 15 s)
 STICK_DEAD_ZONE = 0.3                      # of the half range
 EVENT = struct.Struct('llHHi')             # struct input_event
-LEFT_RIGHT = ('left', 'right')
+# The sides that can have a pad (native-ownership.SIDES); side3 and side4 exist only in QuadPlex (experimental).
+SIDES = ('left', 'right', 'side3', 'side4')
+LEFT_RIGHT = SIDES                         # (the old name: a pad of any side may hold a menu)
+QUAD_ROLES = {'side3': 'player3', 'side4': 'player4'}
+
+
+def shown_side(data):
+    """The side of the one session that has the whole screen, or None (same rule as native-deck-relay.shown_side)."""
+    primary = data.get('primary_side')
+    if primary not in ('left', 'right'):
+        return None
+    layout = data.get('layout')
+    if layout == 'single':
+        return primary
+    if 'side3' in data or layout in ('quad', 'player3', 'player4'):
+        if layout == 'guest':
+            return 'right' if primary == 'left' else 'left'
+        if layout == 'player3':
+            return 'side3'
+        if layout == 'player4':
+            return 'side4'
+    return None
+
+
+def role_of(side, primary):
+    """The target (main, guest, player3, player4, unassigned) of the player who sits at a side."""
+    if side in (None, 'unassigned'):
+        return 'unassigned'
+    return QUAD_ROLES.get(side) or ('main' if side == primary else 'guest')
 
 
 def evdev_ioc(direction, number, size):
@@ -653,8 +773,74 @@ class EvdevSource:
             os.close(self.fd)
 
 
+STEAM_REPORT_SECONDS = 0.008               # the least time between two looks at a Steam Controller's reports
+
+
+def steam_gate():
+    return module('ibex_gate', 'native-ibex-gate.py')
+
+
+class SteamHidrawSource:
+    """The hidraw node of a Steam Controller over Bluetooth, read beside Steam (every open handle of a hidraw node gets
+    every report), as the events the menu helper takes from an evdev pad: buttons, a hat and the left stick. Read-only:
+    nothing is ever written to the controller here. wait() and read() raise OSError when the controller is gone."""
+
+    gamepad, hat, dpad_keys = True, True, False
+
+    def __init__(self, path, gate=None, clock=time.monotonic, sleep=time.sleep):
+        self.path = str(path)
+        self.gate = gate or steam_gate()
+        self.clock, self.sleep = clock, sleep
+        self.ranges = {ABS_X: (-32768, 32767), ABS_Y: (-32768, 32767)}
+        self.values = {}
+        self.last = None
+        self.fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC | os.O_NOFOLLOW)
+
+    def wait(self, timeout):
+        # The controller reports some hundred times a second whether anything is held or not: look at most once per
+        # STEAM_REPORT_SECONDS, and take what came in between in one read().
+        if self.last is not None:
+            rest = STEAM_REPORT_SECONDS - (self.clock() - self.last)
+            if rest > 0:
+                self.sleep(min(rest, timeout))
+        self.last = self.clock()
+        return bool(select.select([self.fd], [], [], timeout)[0])
+
+    def decode(self, report):
+        """The events that one report changes; [] for a report that is no input report."""
+        if not self.gate.valid(report):
+            return []
+        events = []
+        for (kind, code), value in sorted(self.gate.menu_values(report).items()):
+            if self.values.get((kind, code), 0) != value:
+                self.values[kind, code] = value
+                events.append((kind, code, value))
+        return events
+
+    def read(self):
+        events = []
+        for _ in range(64):
+            try:
+                report = os.read(self.fd, 256)
+            except BlockingIOError:
+                break
+            if not report:
+                break
+            events.extend(self.decode(report))
+        return events
+
+    def close(self):
+        with contextlib.suppress(OSError):
+            os.close(self.fd)
+
+
 def open_pad_source(pad):
-    """The evdev node of a pad that carries its buttons (a DualSense has three nodes: pad, touchpad, motion)."""
+    """The evdev node of a pad that carries its buttons (a DualSense has three nodes: pad, touchpad, motion); the hidraw
+    node of a Steam Controller over Bluetooth."""
+    if pad.steam:
+        if not pad.hidraw:
+            raise RuntimeError('the controller has no hidraw node')
+        return SteamHidrawSource(sorted(pad.hidraw, key=natural)[0])
     problem = 'the pad has no evdev node'
     for node in sorted(pad.events, key=natural):
         try:
@@ -767,15 +953,15 @@ class MenuHolds:
         data = self.data
         if not data:
             return False
-        return (data.get(side, {}).get('activity', 'active') == 'active'
-                and (data.get('layout') != 'single' or data.get('primary_side') == side))
+        sole = shown_side(data)
+        return data.get(side, {}).get('activity', 'active') == 'active' and (sole is None or sole == side)
 
     def target(self, side):
         """The side whose menu a pad of `side` drives: the shown one on a single screen (the relays' overlay_target)."""
         data = self.data or {}
-        if data.get('layout') == 'single' and data.get('primary_side') in LEFT_RIGHT:
-            return data['primary_side']
-        return side
+        sole = shown_side(data)
+        # Main's pads always drive Main's menu (Main comes back from another player's full screen with it).
+        return side if sole is None or side == data.get('primary_side') else sole
 
     def menu_open(self, side):
         data = self.data or {}
@@ -1056,7 +1242,7 @@ class PadManager:
 
     def __init__(self, root, registry, registry_module, owners, effective_side, *, sys_root=SYS, dev_root=DEV, host=None,
                  delivery=None, monitor=None, clock=time.monotonic, log=None, holds=None, source_factory=open_pad_source,
-                 menu_factory=menu_module, menu_off=MENU_OFF_FILE):
+                 menu_factory=menu_module, menu_off=MENU_OFF_FILE, sound_file=None):
         self.root, self.registry, self.reg = Path(root), registry, registry_module
         self.owners = dict(owners)                         # side ('left'/'right') -> uid
         self.effective_side, self.sys_root, self.dev_root = effective_side, sys_root, dev_root
@@ -1071,7 +1257,10 @@ class PadManager:
         self.errors, self.retry_at, self.rebinding = {}, {}, {}
         self.vanished = {}                   # id -> the driver binding to restore and when (see vanish)
         self.watch, self.cures = {}, {}      # id -> when to look whether Steam opened it; id -> cures made and when
-        self.scan_due = self.delivery_due = 0.0
+        self.scan_due = 0.0
+        self.delivery_due = {}               # id -> when the pad is delivered again for a restarted Steam
+        self.sound_file = Path(sound_file) if sound_file else self.root / PAD_SOUND_NAME
+        self.sound_owners = None             # what was written last
         self.active = {}
         # The menu for pads nobody mediates (experimental): one reader thread per pad that has an owner.
         self.readers, self.reader_failed = {}, {}   # id -> PadReader; id -> node signature that could not be read
@@ -1120,9 +1309,9 @@ class PadManager:
         owners = [row.get('requested', row.get('target')) for row in others
                   if isinstance(row, dict) and row.get('awake_recently', row.get('connected'))]
         owners += self.awake_owners()
-        main_has, guest_has = 'main' in owners, 'guest' in owners
-        return dict(owner=self.reg.first_owner(state, main_has, guest_has), layout=state.get('layout'),
-                    main_has=main_has, guest_has=guest_has)
+        has = {role: role in owners for role in self.reg.QUAD_ORDER}
+        return dict(owner=self.reg.first_owner(state, has), layout=state.get('layout'),
+                    main_has=has['main'], guest_has=has['guest'], player3_has=has['player3'], player4_has=has['player4'])
 
     def remember(self, pad, target):
         number = self.reg.save_record(self.registry.directory, pad.id,
@@ -1136,7 +1325,7 @@ class PadManager:
         forgotten (the router refuses it); a pad that was found again is recorded afresh, with a new number."""
         self.names.pop(key, None)
         for table in (self.applied, self.delivered, self.locked, self.rebinding, self.errors, self.watch,
-                      self.retry_at, self.cures):
+                      self.retry_at, self.cures, self.delivery_due):
             table.pop(key, None)
 
     # -- one look
@@ -1144,7 +1333,8 @@ class PadManager:
     def scan(self):
         found = {pad.id: pad for pad in discover(self.sys_root, self.dev_root)}
         for key in set(self.pads) - set(found):                         # gone: what was delivered goes with it
-            for table in (self.applied, self.delivered, self.locked, self.rebinding, self.errors, self.watch):
+            for table in (self.applied, self.delivered, self.locked, self.rebinding, self.errors, self.watch,
+                          self.delivery_due):
                 table.pop(key, None)
         self.pads = found
 
@@ -1160,7 +1350,8 @@ class PadManager:
             target = facts['owner']
             self.remember(pad, target)
             self.log({'native_pad_new': pad.name, 'id': key, 'target': target, 'layout': facts['layout'],
-                      'main_has': facts['main_has'], 'guest_has': facts['guest_has']})
+                      'main_has': facts['main_has'], 'guest_has': facts['guest_has'],
+                      'player3_has': facts['player3_has'], 'player4_has': facts['player4_has']})
 
     def tick(self, state, others=()):
         """One pass: look for pads when udev said so (or now and then), lock them down, move and deliver them.
@@ -1179,8 +1370,37 @@ class PadManager:
             if self.menu_on:
                 self.sync_readers(now)
                 self.holds.service(now)
+            self.publish_sound(state)
         except Exception as error:
             self.log({'native_pads_wait': str(error)[:250]})
+
+    def publish_sound(self, state):
+        """Say which side each connected USB pad belongs to (where it is wanted, so a move does not flap), for the audio
+        router: the pad's sound card follows it. A pad nobody owns, or that is gone, is not in the file."""
+        owners = {}
+        for key, pad in sorted(self.pads.items()):
+            if key not in self.registry.devices:
+                continue
+            side = self.effective_side(self.registry.target(key), state)
+            usb = usb_device_of(pad.anchor, self.sys_root) if side in self.owners and pad.transport == 'usb' else None
+            if usb:
+                owners[usb] = side
+        if owners == self.sound_owners:
+            return
+        try:
+            temporary = self.sound_file.with_name(self.sound_file.name + '.new')
+            temporary.write_text(json.dumps(owners, sort_keys=True))
+            temporary.chmod(0o644)
+            temporary.replace(self.sound_file)
+        except OSError as error:
+            message = 'cannot write ' + str(self.sound_file) + ': ' + str(error)[:120]
+            if self.errors.get('sound') != message:        # (tried again at the next look, said once)
+                self.log({'native_pad_sound': message})
+            self.errors['sound'] = message
+            return
+        self.errors.pop('sound', None)
+        self.sound_owners = owners
+        self.log({'native_pad_sound': owners})
 
     def sync_readers(self, now):
         """A reader for every pad that belongs to Main or Guest (as applied); none for a pad that left, moved or whose node
@@ -1212,12 +1432,34 @@ class PadManager:
             self.reader_failed.pop(key, None)
             reader.start()
 
+    def lock_node(self, key, node, identity=None):
+        """Lock one node of a pad on the host and say so (the trace shows every lock and grant of a pad's node)."""
+        self.host.lock(node, identity or node_identity(node))
+        self.log({'native_pad_lock': str(node), 'id': key})
+
+    def grant_node(self, key, side, node, identity, say=True):
+        self.host.grant(node, self.owners[side], identity)
+        if say:
+            self.log({'native_pad_grant': str(node), 'id': key, 'side': side})
+
     def lock_down(self, key, pad):
-        signature = pad.signature()
-        if self.locked.get(key) == signature:
+        guarded = tuple((str(node), tuple(node_identity(node) or ())) for node in pad.guarded)
+        signature = (pad.signature(), guarded)
+        before = self.locked.get(key)
+        if before == signature:
             return
-        for node in pad.nodes:
-            self.host.lock(node, node_identity(node))
+        # Only the guarded nodes changed (hid-steam's own gamepad and sensor nodes come and go with every open of the
+        # hidraw node): the pad's own nodes were locked before and may have been delivered since; leave them and their
+        # grants alone and lock the new guarded nodes only.
+        same = bool(before) and before[0] == signature[0]
+        if not same:
+            for node in pad.nodes:
+                self.lock_node(key, node)
+        for node, entry in zip(pad.guarded, guarded):    # (these go away by themselves: a node that just left is no fault)
+            if same and entry in before[1]:
+                continue
+            with contextlib.suppress(OSError, RuntimeError):
+                self.lock_node(key, node)
         self.locked[key] = signature
 
     def settle(self, key, pad, state, now):
@@ -1243,7 +1485,7 @@ class PadManager:
                 seen = self.check_opened(key, pad, want, state, now) if want in self.owners else None
                 if seen == 'cure':
                     return
-                if (want in self.owners and now >= self.delivery_due
+                if (want in self.owners and now >= self.delivery_due.get(key, 0.0)
                         and state.get(want, {}).get('activity', 'active') == 'active'):
                     self.deliver(key, pad, want, announce=False)      # a restarted Steam needs its pads again
                     if seen != 'unopened':
@@ -1266,7 +1508,7 @@ class PadManager:
     def deliver(self, key, pad, side, announce):
         nodes = [(node, node_identity(node)) for node in pad.nodes]
         for node, identity in nodes:
-            self.host.grant(node, self.owners[side], identity)
+            self.grant_node(key, side, node, identity, say=announce)    # (the periodic delivery repeats what stands)
         try:
             process = self.delivery.deliver(side, nodes)
         except Exception:
@@ -1275,21 +1517,30 @@ class PadManager:
             # on the Steam Machine: a DualSense meant for Guest, then moved to Main, readable by both).
             for node, identity in nodes:
                 with contextlib.suppress(Exception):
-                    self.host.lock(node, identity)
+                    self.lock_node(key, node, identity)
             self.locked.pop(key, None)
+            # A Steam that restarts makes every redelivery fail while its namespace is gone. The pad is then a new one
+            # to it: the next delivery that works announces it, arms the open check, and counts cures from nothing.
+            self.delivered.pop(key, None)
+            self.watch.pop(key, None)
+            self.cures.pop(key, None)
             raise
         if announce:
-            for node, _ in nodes:
-                self.host.notify(node)
-            for node, identity in nodes:                    # (udev set the modes again: the ACL mask is gone with them)
-                self.host.grant(node, self.owners[side], identity)
-            self.delivery.announce(process, nodes[:len(pad.hidraw)][:1])
-        self.delivery_due = self.clock() + self.DELIVERY_SECONDS
+            self.poke(key, pad, side, process, nodes)
+        self.delivery_due[key] = self.clock() + self.DELIVERY_SECONDS
+
+    def poke(self, key, pad, side, process, nodes):
+        """Tell Steam to look at a pad that was just granted and mounted (udev add, then the first hidraw node)."""
+        for node, _ in nodes:
+            self.host.notify(node)
+        for node, identity in nodes:                    # (udev set the modes again: the ACL mask is gone with them)
+            self.grant_node(key, side, node, identity)
+        self.delivery.announce(process, nodes[:len(pad.hidraw)][:1])
 
     def release(self, key, pad, side, now):
         """The pad leaves the side it was delivered to: ACLs off, then the driver lets go so no old handle works."""
         for node in pad.nodes:
-            self.host.lock(node, node_identity(node))
+            self.lock_node(key, node)
         before = pad.signature()
         self.vanish(key, pad, now)
         self.rebinding[key] = dict(before=before, deadline=now + self.VANISH_SECONDS + self.REBIND_SECONDS)
@@ -1357,11 +1608,13 @@ class PadManager:
                 self.log({'native_pad_error': pad.name, 'id': key, 'reason': self.UNOPENED})
             watch.update(gave_up=True, check_at=now + 2 * self.OPEN_SECONDS)
             self.errors[key] = self.UNOPENED
+            with contextlib.suppress(Exception):        # (a Steam that is not there cannot be told; the next look tries again)
+                self.poke(key, pad, side, self.delivery.steam(side), [(node, node_identity(node)) for node in pad.nodes])
             return 'unopened'
         self.cures[key] = dict(count=count + 1, at=now)
         self.log({'native_pad_cure': pad.name, 'id': key, 'side': side, 'attempt': count + 1})
         for node in pad.nodes:
-            self.host.lock(node, node_identity(node))
+            self.lock_node(key, node)
         self.vanish(key, pad, now)
         for table in (self.applied, self.delivered, self.locked, self.watch):
             table.pop(key, None)
@@ -1376,7 +1629,7 @@ class PadManager:
             pad = self.pads.get(key)
             requested = self.registry.target(key) if key in self.registry.devices else 'unassigned'
             side = self.applied.get(key) if pad else None
-            target = ('unassigned' if side in (None, 'unassigned') else 'main' if side == primary else 'guest')
+            target = role_of(side, primary)
             rows.append(dict(id=key, name=pad.name if pad else self.names[key],
                              index=self.registry.devices.get(key, {}).get('index'), connected=bool(pad), target=target,
                              requested=requested, active=False, node='', backend='generic-pad',
@@ -1402,17 +1655,33 @@ JOURNAL = 'native-pads.json'
 BLUEZ_DIR = Path('/etc/dbus-1/system.d')
 
 
-def bluez_policy(guest_user):
+def bluez_policy(guest_user, extra_users=()):
     """A D-Bus system bus policy that gives the Guest account no access to Bluetooth, system updates and SteamOS Manager.
 
     Bluetooth is managed by Main's Steam only (BlueZ is reached over D-Bus; the side has no CAP_NET_RAW, so it has no
     other way in). Guest's Steam runs with SteamOS's own flags (-steamos3) for the resolution settings, and so shows
     the System page too: Atomupd1 (updates, branch) and SteamOSManager1 (its system service takes calls from anyone on
     the bus: power profile, fan, formatting a card) are closed to Guest as well. NetworkManager, UDisks2 and logind
-    stay as they are: their changes need the wheel group or an active local session, which Guest does not have."""
+    stay as they are: their changes need the wheel group or an active local session, which Guest does not have.
+
+    extra_users (QuadPlex, experimental) are the accounts of the other guest-role sides: each gets the same policy block."""
     if not USER_NAME.fullmatch(guest_user or ''):
         raise ValueError('invalid Guest account name')
+    for extra in extra_users:
+        if not USER_NAME.fullmatch(extra or ''):
+            raise ValueError('invalid Guest account name')
     user = quoteattr(guest_user)
+    block = ('  <policy user=%s>\n    <deny own_prefix="org.bluez"/>\n    <deny send_destination="org.bluez"/>\n'
+             '    <deny receive_sender="org.bluez"/>\n'
+             '    <deny send_destination="com.steampowered.Atomupd1"/>\n'
+             '    <deny send_destination="com.steampowered.SteamOSManager1"/>\n'
+             '  </policy>\n')
+    if extra_users:
+        return ('<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-BUS Bus Configuration 1.0//EN"\n'
+                ' "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">\n'
+                '<!-- Owned by DosPlex; removed by recovery. The Steam of a guest-role side must not pair, forget or '
+                'configure Bluetooth devices, update the system or use SteamOS Manager. -->\n<busconfig>\n'
+                + ''.join(block % quoteattr(name) for name in (guest_user, *extra_users)) + '</busconfig>\n')
     return ('<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-BUS Bus Configuration 1.0//EN"\n'
             ' "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">\n'
             '<!-- Owned by DosPlex; removed by recovery. Guest\'s Steam must not pair, forget or configure Bluetooth devices, '
@@ -1509,19 +1778,32 @@ def sweep_stale(dbus_dir=BLUEZ_DIR, run_dir=Path('/run'), keep=None, run=subproc
     return dict(removed=removed, kept=kept)
 
 
-def policy_in_place(root, guest_user, dbus_dir=BLUEZ_DIR):
+def policy_in_place(root, guest_user, dbus_dir=BLUEZ_DIR, extra_users=()):
     """Whether this session's Guest policy file is there with exactly the text it should have (install_policy wrote it
     and the bus took it, before the compositor started). True too when there is no Guest account to keep out."""
     if guest_user is None:
         return True
     policy = Path(dbus_dir) / ('dosplex-' + Path(root).name.removeprefix('dosplex-trial-') + '-guest-no-bluez.conf')
     try:
-        return stat.S_ISREG(policy.lstat().st_mode) and policy.read_bytes() == bluez_policy(guest_user).encode()
+        return stat.S_ISREG(policy.lstat().st_mode) and policy.read_bytes() == bluez_policy(guest_user, extra_users).encode()
     except OSError:
         return False
 
 
-def install_policy(root, guest_user, dbus_dir=BLUEZ_DIR, run_dir=Path('/run'), run=subprocess.run):
+def policy_lacks(root, guest_user, dbus_dir=BLUEZ_DIR, extra_users=()):
+    """The first extra (QuadPlex) account that this session's policy file does not name, or None (no file, or all named)."""
+    policy = Path(dbus_dir) / ('dosplex-' + Path(root).name.removeprefix('dosplex-trial-') + '-guest-no-bluez.conf')
+    try:
+        text = policy.read_text()
+    except (OSError, UnicodeError):
+        return None
+    for name in extra_users:
+        if '<policy user=%s>' % quoteattr(name) not in text:
+            return name
+    return None
+
+
+def install_policy(root, guest_user, dbus_dir=BLUEZ_DIR, run_dir=Path('/run'), run=subprocess.run, extra_users=()):
     """Write the Guest bluez policy before the compositor starts: sweep stale policies, journal first, write, reload.
 
     Returns the policy path as a string; None when guest_user is None (a session without a Guest account)."""
@@ -1533,8 +1815,8 @@ def install_policy(root, guest_user, dbus_dir=BLUEZ_DIR, run_dir=Path('/run'), r
     session_id = root.name.removeprefix('dosplex-trial-')
     sweep_stale(dbus_dir=dbus_dir, run_dir=run_dir, keep=session_id, run=run)
     policy = Path(dbus_dir) / ('dosplex-' + session_id + '-guest-no-bluez.conf')
-    journal_add(root, {str(policy): bluez_policy(guest_user).encode()})
-    content = bluez_policy(guest_user).encode()
+    content = bluez_policy(guest_user, extra_users).encode()
+    journal_add(root, {str(policy): content})
     try:
         Path(policy).parent.mkdir(mode=0o755, parents=True, exist_ok=True)
         write_file(policy, content)
@@ -1551,8 +1833,10 @@ def install_policy(root, guest_user, dbus_dir=BLUEZ_DIR, run_dir=Path('/run'), r
     return str(policy)
 
 
-def install(root, guest_user, rules_dir=Path('/run/udev/rules.d'), dbus_dir=BLUEZ_DIR, run=subprocess.run):
+def install(root, guest_user, rules_dir=Path('/run/udev/rules.d'), dbus_dir=BLUEZ_DIR, run=subprocess.run, extra_users=()):
     """Write the runtime udev rule and the Guest bluez policy, journaled first so that recovery can remove them.
+    extra_users (QuadPlex: the accounts of side3 and side4, the transaction's quad_users) are in the policy too, the same
+    text the session's start wrote.
 
     Returns {'rule': path, 'policy': path, 'reload_failed': [...]}. The rule's name carries the trial id."""
     root = Path(root)
@@ -1562,7 +1846,7 @@ def install(root, guest_user, rules_dir=Path('/run/udev/rules.d'), dbus_dir=BLUE
     policy = Path(dbus_dir) / ('dosplex-' + root.name.removeprefix('dosplex-trial-') + '-guest-no-bluez.conf')
     files = {str(rule): rule_text(root.name).encode()}
     if guest_user is not None:                      # (a transaction without a Guest account has no one to keep from Bluetooth)
-        files[str(policy)] = bluez_policy(guest_user).encode()
+        files[str(policy)] = bluez_policy(guest_user, extra_users).encode()
     journal_add(root, files)
     for path, content in files.items():
         target = Path(path)

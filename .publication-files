@@ -195,6 +195,7 @@ packaging/steamos/session/native-ibex-gate.py
 packaging/steamos/session/native-neptune-gate.py
 packaging/steamos/session/native-output-delivery.py
 packaging/steamos/session/native-output-watch.py
+packaging/steamos/session/native-receiver-watch.py
 packaging/steamos/session/native-ownership.py
 packaging/steamos/session/native-pads.py
 packaging/steamos/session/native-routing.py
@@ -226,6 +227,7 @@ docs/manual/14-when-something-is-wrong.md
 docs/manual/15-limits-of-the-alpha.md
 docs/manual/16-tell-us-how-it-went.md
 docs/manual/17-experimental.md
+docs/manual/18-the-shared-game-library.md
 docs/manual/menu-chord.png
 docs/manual/menu-chord.svg
 docs/manual/README.md
@@ -293,3 +295,11 @@ docs/help/menu-chord.png
 docs/help/menu-chord.svg
 docs/help/move-controller.png
 docs/help/move-controller.svg
+packaging/setup/install-dosplex.desktop
+docs/setup-interface.md
+packaging/steamos/dosplex-setup.py
+packaging/setup/discord-qr.png
+tests/dosplex-setup-test.py
+tests/dosplex-setup-view-test.py
+tests/dosplex-setup-backend-test.py
+tests/setup-launcher-test.py

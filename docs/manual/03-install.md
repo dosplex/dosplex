@@ -1,6 +1,7 @@
 # Install
 
-Work in Desktop mode, in a terminal.
+Work in Desktop mode. You can install with a window: put the archive, its signature file and `install-dosplex.desktop`
+in one folder and double-click "Install DosPlex". The steps below do the same in a terminal.
 
 1. Press <kbd>Steam</kbd>, choose **Power**, then **Switch to Desktop**.
 2. Set a password for the `deck` user if it has none: run `passwd`.
@@ -11,6 +12,8 @@ Work in Desktop mode, in a terminal.
 7. In Gaming mode, start DosPlex from Steam's library (**Library**, **Non-Steam**, **DosPlex**), or from the DosPlex icon on the desktop.
 
 The installer checks your device first and changes nothing when a check fails.
+
+A new install turns the shared game library on. To install without it, add `--no-library` to the install command, or untick it in the installer window. See [The shared game library](18-the-shared-game-library.md). After an install, DosPlex Setup is in the application menu in Desktop mode. So is **Return to Gaming Mode**, when SteamOS has its own shortcut for it, to go back to Gaming mode without the Steam menu.
 
 > [!WARNING]
 > Starting DosPlex switches the device to Gaming mode. Save your desktop work first. With `--start` on the install command it starts right after the install.
@@ -31,6 +34,8 @@ The installer adds **DosPlex** to Steam's library while Steam runs. If it could 
 
 - Start Steam, then run `sudo /opt/dosplex/bin/dosplex entry on`.
 - Or in Desktop mode, in Steam, choose **Games**, then **Add a Non-Steam Game to My Library**, tick **DosPlex** and choose **Add Selected Programs**.
+
+The entry belongs to the Steam account that is signed in. After you switch to another account, run `sudo /opt/dosplex/bin/dosplex entry on` to add it for that one.
 
 `entry status` checks the entry. `entry off` removes it.
 

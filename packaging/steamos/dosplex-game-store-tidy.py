@@ -438,6 +438,9 @@ def _candidates(layout, user, entry):
                 continue
         except OSError:
             continue
+        # Root renames files out of this library: only one that belongs to the account that lists it.
+        if lib != own and not store.owned_library(lib, entry.pw_uid):
+            continue
         folder = _folder_of(layout, user, lib)
         try:
             names = sorted(os.listdir(folder))

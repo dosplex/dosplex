@@ -127,7 +127,7 @@ int main(void) {
 #define wlr_log(...) ((void)0)
 struct compositor;
 struct side_ctx { struct compositor *comp; int state; bool recovery_required, auth_error, auto_login_suppressed; void *auth; };
-struct compositor { struct side_ctx left, right; int requests; };
+struct compositor { struct side_ctx left, right, side3, side4; bool quadplex; int requests; };
 static bool call_auth_helper(struct side_ctx *ctx, const char *action, const char *user, const char *password) {
     ctx->comp->requests++; ctx->auth = ctx; return true;
 }
@@ -176,6 +176,7 @@ int main(void) {
 #define AUTH_HELPER_TIMEOUT_MS 700
 #define wlr_log(...) ((void)0)
 #define SIDE_LEFT 0
+static const char *side_name(int id) { return id ? "right" : "left"; }
 struct dosplex_config { bool allow_nested_sessions; };
 struct compositor { struct dosplex_config config; struct wl_display *display; };
 struct side_ctx { struct compositor *comp; int id; struct auth_job *auth; bool auth_error; char owner[64], supervisor_instance[33]; };

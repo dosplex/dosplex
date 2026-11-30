@@ -15,6 +15,10 @@ import stat
 import struct
 import time
 
+# Every side that can own a controller; side3 and side4 exist only in QuadPlex (experimental). The allow-lists of the
+# other native-*.py files are this tuple (they read the owners of the transaction, which carry only the sides in use).
+SIDES = ('left', 'right', 'side3', 'side4')
+
 
 def device_specs(transaction):
     """Only explicitly journaled controller slots join capture and routing."""
@@ -34,7 +38,7 @@ def device_specs(transaction):
             raise ValueError('invalid native slot identity')
         default=entry.get('default_target','main')  # (ADR-014: a controller nobody named belongs to Main)
         # 'auto' (ADR-014 as amended 2026-11-23): the owner is decided when the controller is first awake.
-        if default not in ('main','guest','unassigned','auto'):raise ValueError('invalid native default owner')
+        if default not in ('main','guest','player3','player4','unassigned','auto'):raise ValueError('invalid native default owner')
         result.append(('controller-'+token,entry.get('name','Steam Controller'), default))
     return result
 
@@ -44,10 +48,11 @@ class Ownership:
         self.root, self.planpath, self.plan = root, planpath, plan
         self.node, self.proc = node, proc
         self.owners = transaction['steam_input_owners']
-        if set(self.owners) != {'left', 'right'} or any(
+        # Two owners, Main's and Guest's; in QuadPlex (experimental) four, side3 and side4 included.
+        if set(self.owners) not in ({'left', 'right'}, set(SIDES)) or any(
                 type(uid) is not int or uid < 1000 for uid in self.owners.values()):
             raise ValueError('invalid enrolled native owners')
-        if len(set(self.owners.values())) != 2:
+        if len(set(self.owners.values())) != len(self.owners):
             raise ValueError('native owners must be separate accounts')
         self.side = plan.get('routing_side', plan['side'])
         self.uid_for(self.side)

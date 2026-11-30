@@ -19,6 +19,7 @@ For DosPlex 0.1.0 alpha on SteamOS. **Help** in the DosPlex menu shows a cheat s
 15. [Limits of the alpha](15-limits-of-the-alpha.md)
 16. [Tell us how it went](16-tell-us-how-it-went.md)
 17. [Experimental](17-experimental.md)
+18. [The shared game library](18-the-shared-game-library.md)
 
 The [installation guide](../steamos-installation.md) has every option of the installer, and
 [the limitations page](../limitations.md) has the engineering detail behind chapter 15.

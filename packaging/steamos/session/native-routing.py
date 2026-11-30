@@ -30,6 +30,10 @@ PREFERENCES=Path('/var/lib/dosplex/controllers')
 delivery=module('hid_delivery','native-hid-delivery.py')
 
 
+# The sides of players 3 and 4 (QuadPlex, experimental); Main and Guest use the two screen sides.
+QUAD_SIDES={'player3':'side3','player4':'side4'}
+
+
 def preferences(root):
     """The directory of the saved owners and numbers of the controllers.
 
@@ -43,6 +47,13 @@ def effective_side(target, state):
     primary=state['primary_side']
     if primary not in ('left','right'):raise ValueError('invalid Main side')
     if target=='unassigned':return 'unassigned'
+    # player3 and player4 are side3 and side4 in QuadPlex (experimental). In a session of two players they have no side:
+    # the controller is free (unassigned) and keeps its saved player for the next QuadPlex. Mapping it to side3 there made
+    # the delivery fail ("sides/side3/session.json" missing) and roll back every move, Main's included (Steam Deck,
+    # 2026-11-28).
+    if target in QUAD_SIDES:
+        quad='side3' in state or state.get('layout') in ('quad','player3','player4')
+        return QUAD_SIDES[target] if quad else 'unassigned'
     if target not in ('main','guest'):raise ValueError('invalid controller target')
     # The layout does not move a controller. A single screen used to hand Guest's controllers to Main, so Main's Steam met a new
     # controller (and was poked for it) when Guest went to standby, rebuilt its virtual gamepad and the game kept the old one;
@@ -50,6 +61,14 @@ def effective_side(target, state):
     # ownership retained, and Main's Steam is left alone. Main's menu still hears every controller (the relay's overlay_target).
     if target=='main':return primary
     return 'right' if primary=='left' else 'left'
+
+
+def role_of(side, state):
+    """The target (main, guest, player3, player4) of the player who sits at a side, or 'unassigned'."""
+    if side=='unassigned':return 'unassigned'
+    for role,quad_side in QUAD_SIDES.items():
+        if side==quad_side:return role
+    return 'main' if side==state['primary_side'] else 'guest'
 
 
 def transfer_order(current, desired, primary):
@@ -126,7 +145,7 @@ class Router:
             # A controller with a saved record keeps its owner and its number; one without (or whose record cannot be read) is
             # recorded now with the owner it was handed over with, which is Main's unless the start named another.
             self.registry.observe(key,name,default,backend='native')
-            self.devices[key]=dict(kind=kind,name=name,plan=plan,path=path,
+            self.devices[key]=dict(kind=kind,name=name,plan=plan,path=path,default=default,
                                    endpoint=self.runtime/('native-'+kind+'-capture.sock'))
         delivery.protect_sources(root,[device['plan'] for device in self.devices.values()])
         self.current={key:self.plan(key).get('routing_side',device['plan']['side'])
@@ -146,10 +165,13 @@ class Router:
         # failure here leaves it there, and the receivers' routing goes on; only a session whose policy is NOT in place
         # must not go on with a Guest who could reach Bluetooth.
         guest_user=tx.get('guest_user')
-        try:print(json.dumps({'native_pads_installed':pads.install(root,guest_user)}),flush=True)
+        quad_users=list(tx.get('quad_users') or ())      # (QuadPlex: side3 and side4 are kept from Bluetooth like Guest)
+        try:print(json.dumps({'native_pads_installed':pads.install(root,guest_user,extra_users=quad_users)}),flush=True)
         except Exception as error:
             print(json.dumps({'native_pads_install_failed':str(error)[:200]}),flush=True)
-        if not pads.policy_in_place(root,guest_user):
+        if not pads.policy_in_place(root,guest_user,extra_users=quad_users):
+            lacking=pads.policy_lacks(root,guest_user,extra_users=quad_users) if quad_users else None
+            if isinstance(lacking,str):raise RuntimeError('%s is not kept from Bluetooth: its policy is not in place'%lacking)
             raise RuntimeError('Guest is not kept from Bluetooth: its policy is not in place')
         try:
             return pads.PadManager(root,self.registry,registry,tx['steam_input_owners'],effective_side,monitor=pads.UdevMonitor())
@@ -237,23 +259,61 @@ class Router:
         now=time.monotonic();seen=self.__dict__.setdefault('awake_at',{})
         for key in self.devices:
             if awake(key):seen[key]=now
+        before=self.recently_awake
         self.recently_awake=frozenset(key for key in self.devices if now-seen.get(key,-1e9)<self.AWAKE_GRACE)
         if not hasattr(self.registry,'pending'):
             self.waiting=frozenset();return
         pads=getattr(self,'pads',None)
-        for key in sorted(self.devices,key=lambda key:(self.index(key) or 0,key)):
+        order=sorted(self.devices,key=lambda key:(self.index(key) or 0,key))
+        self.give_way(state,[key for key in order if awake(key) and key not in before],pads)
+        for key in order:
             if not awake(key) or not self.registry.pending(key):continue
             owners=[self.registry.target(other) for other in self.devices
                     if other!=key and other in self.recently_awake and not self.registry.pending(other)]
             if pads is not None and hasattr(pads,'awake_owners'):owners+=pads.awake_owners()
-            owner=registry.first_owner(state,'main' in owners,'guest' in owners)
+            owner=registry.first_owner(state,{role:role in owners for role in registry.QUAD_ORDER})
             self.registry.decide(key,owner)
             # What the decision saw goes into the log with it: a first owner that surprises somebody can be explained.
             print(json.dumps({'native_first_owner':{'id':key[:8],'number':self.index(key),
                 'name':self.devices[key].get('name'),'owner':owner,'layout':state.get('layout'),
-                'main_has':'main' in owners,'guest_has':'guest' in owners}}),flush=True)
+                'main_has':'main' in owners,'guest_has':'guest' in owners,
+                'player3_has':'player3' in owners,'player4_has':'player4' in owners}}),flush=True)
         # The receiver slots that still wait for a controller: Devices lists them after the real controllers (tick).
         self.waiting=frozenset(key for key in self.devices if self.registry.pending(key))
+
+    def give_way(self,state,woken,pads):
+        """A controller that wakes as Main's by DosPlex's own choice becomes the second player's when they have none.
+
+        The first owner is DosPlex's guess at the moment a controller was first awake, and it is saved. The guess can
+        be wrong for good. Seen on the Steam Machine with 0.1.0-alpha.7, first start after a new install: a gamepad
+        on Bluetooth connected between the two Steam Controllers and was the second player's, so the second Steam
+        Controller was the third controller and Main's; the gamepad went off, and from then on both Steam Controllers
+        were Main's at every start and the second player had none. The same comes of a first controller that fell
+        asleep before the second one woke (both are Main's), and of two that first woke with Main alone on the screen.
+
+        So a saved owner that nobody chose is looked at again when its controller wakes (woken: awake now and not
+        within AWAKE_GRACE before, in the order of the numbers; at a start that is every controller that is awake).
+        It goes to the second player when all of this holds: the slot was enrolled for a first owner and the user has
+        chosen none for it (registry.chosen: a choice in Devices is kept and always wins), it is Main's, the second
+        player is on the screen with no controller that is awake, Main has another one that is awake and stays, and no
+        Steam Controller that DosPlex knows is the second player's (one that is asleep keeps its place: the player who
+        wakes theirs first must not take the other's). Of two that wake at once the one with the lower number stays.
+        The new owner is saved like the first one, and the log says what it saw."""
+        if not hasattr(self.registry,'chosen') or state.get('layout')=='single':return
+        mine=lambda key:(self.devices[key].get('default')=='auto' and not self.registry.pending(key)
+                         and not self.registry.chosen(key) and self.registry.target(key)=='main')
+        later=[key for key in woken if mine(key)]
+        for key in list(later):
+            later.remove(key)
+            known=[other for other in self.devices if other!=key and not self.registry.pending(other)]
+            if any(self.registry.target(other)=='guest' for other in known):continue
+            owners=[self.registry.target(other) for other in known if other in self.recently_awake and other not in later]
+            if pads is not None and hasattr(pads,'awake_owners'):owners+=pads.awake_owners()
+            if 'main' not in owners or 'guest' in owners:continue
+            self.registry.decide(key,'guest')
+            print(json.dumps({'native_owner_gives_way':{'id':key[:8],'number':self.index(key),
+                'name':self.devices[key].get('name'),'was':'main','owner':'guest','layout':state.get('layout'),
+                'main_has_another':True,'guest_has':False}}),flush=True)
 
     def tick(self):
         self.systemd_error=None
@@ -321,7 +381,7 @@ class Router:
             # The row says where the controller is delivered now (a layout moves nothing, effective_side): the owner it asked for
             # while that is in place, else the side that holds it.
             target=requested[key] if target==desired[key] else (
-                'unassigned' if target=='unassigned' else 'main' if target==state['primary_side'] else 'guest')
+                role_of(target,state))
             rows.append(dict(id=key,name=device['name'],index=self.index(key),connected=status['connected'],
                 awake_recently=bool(status['connected'] or key in self.recently_awake),
                 waiting=bool(key in self.waiting and not status['connected']),

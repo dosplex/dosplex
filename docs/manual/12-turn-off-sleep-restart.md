@@ -34,6 +34,7 @@ Main's Steam can restart or shut down the machine too: press <kbd>Steam</kbd>, c
 
 ## Sleep
 
+- On a Steam Deck, a short press of the power button puts the whole machine to sleep, in every layout. Hold it for one second and Main's menu opens on **Session**. Steam's own power menu does not open from the button while DosPlex runs.
 - With two players the machine does not sleep by itself. Choose **Sleep** or press the power button when you are done.
 - Steam's screensaver comes on a side nobody uses, and about once an hour it goes away for five minutes.
 - A session in Standby stays in Standby.

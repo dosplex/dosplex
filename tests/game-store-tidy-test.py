@@ -1460,6 +1460,15 @@ class LibrariesAndDisks(DiskEnv):
         with self.assertRaisesRegex(TidyError, 'not installed'):
             tidy.share(self.layout, 'main', '100', USERS)
 
+    def test_a_listed_library_of_another_account_is_not_a_source(self):
+        folder = self.usb_library('main')
+        self.install('main', {'a': b'1'}, library=folder)
+        self.list_libraries('main', folder)
+        entry = self.entries['main']
+        self.assertEqual([item[0] for item in tidy._candidates(self.disk, 'main', entry)], ['100'])
+        with patch.object(tidy.store, 'owned_by', lambda info, uid: False):
+            self.assertEqual(tidy._candidates(self.disk, 'main', entry), [])
+
     def test_the_disk_store_lists_only_the_games_on_its_own_filesystem(self):
         self.install('main', {'a': b'1'}, library=self.usb_library('main'))
         self.install('main', {'a': b'1'}, appid='101', installdir='Near')

@@ -72,7 +72,7 @@ class Manager(dbus.service.Object):
 
 
 def main():
-    if os.environ.get('DOSPLEX_SESSION_RUNTIME') != '1' or os.environ.get('DOSPLEX_SIDE') not in ('left', 'right'):
+    if os.environ.get('DOSPLEX_SESSION_RUNTIME') != '1' or os.environ.get('DOSPLEX_SIDE') not in ('left', 'right', 'side3', 'side4'):
         raise RuntimeError('requires a private DosPlex side')
     endpoint = os.environ['DOSPLEX_SESSION_CONTROL']
     instance = os.environ['DOSPLEX_SESSION_INSTANCE']

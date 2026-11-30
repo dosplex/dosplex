@@ -263,6 +263,25 @@ class PowerActionTests(unittest.TestCase):
         self.assertIn('close: done', result.stderr)
         self.assertTrue(self.trial.is_dir())
 
+    def test_request_stop_says_which_sides_steam_was_asked(self):
+        # Step a asked the right side's Steam; the left side has none, so it was not asked. Only the asked side's
+        # supervisor is told, so that it does not ask that Steam again.
+        self.add_steam('right')
+        self.steam_mode('exit 0.2')
+        result = self.run_helper('close')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        stops = {line.split()[2]: line for line in self.recorded() if line.startswith('supervisor')}
+        self.assertEqual(sorted(stops), ['left', 'right'])
+        self.assertIn('request-stop right --steam-asked', stops['right'])
+        self.assertNotIn('--steam-asked', stops['left'])
+
+    def test_request_stop_says_so_also_when_the_wait_ran_out(self):
+        self.add_steam('left')
+        self.steam_mode('hang')
+        result = self.run_helper('close', '--side', 'left', '--steam-timeout', '1')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('request-stop left --steam-asked', ' '.join(self.recorded()))
+
     def test_close_finds_its_sides_from_its_own_place_when_nothing_is_said(self):
         result = subprocess.run([sys.executable, str(self.helper), '--steam', str(self.steam), '--proc-root',
                                  str(self.proc), 'close'], capture_output=True, text=True, timeout=60,

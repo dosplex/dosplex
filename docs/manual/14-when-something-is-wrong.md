@@ -37,6 +37,14 @@ The game remembers the size from its own video settings. If you last played it i
 
 Usual causes: the TV is off, or a SteamOS update the release was not tested on ([Install](03-install.md)).
 
+## Steam asks for the language and to sign in again
+
+This happened to some people on 0.1.0-alpha.7 after a few quick starts of DosPlex. Nothing of your library is lost. SteamOS kept your old settings in a folder named `dot-steam.bak.NUMBER` in your home folder. Updating DosPlex prevents it.
+
+## The desktop icons are gone in SteamOS's Desktop mode
+
+After a player had opened the desktop inside DosPlex, the desktop of SteamOS could show no icons, "Return to Gaming Mode" included (0.1.0-alpha.7 and earlier). The desktop inside DosPlex had overwritten the current activity that SteamOS's desktop keeps. Updating DosPlex puts it right, and the next login to Desktop mode shows the icons again. Until then, open Konsole and run `steamosctl switch-to-game-mode` to go back to Gaming mode.
+
 ## A command stopped
 
 - A wrong hash, an untested version or a missing display changed nothing.

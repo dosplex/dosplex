@@ -25,6 +25,9 @@ import stat
 import subprocess
 import sys
 
+# The sides that can own a controller (native-ownership.SIDES); side3 and side4 exist only in QuadPlex (experimental).
+SIDES = ('left', 'right', 'side3', 'side4')
+
 LIBC = ctypes.CDLL(None, use_errno=True)
 
 
@@ -376,7 +379,7 @@ def save_delivery_ledger(path, ledger):
 
 def output_owner(transaction, side, session):
     """Authorize only explicitly enrolled account outputs, never arbitrary UIDs."""
-    if side not in ('left', 'right') or transaction.get('phase') != 'started':
+    if side not in SIDES or transaction.get('phase') != 'started':
         raise RuntimeError('side is not active')
     owners = transaction.get('steam_input_owners')
     if owners is None:
@@ -732,7 +735,7 @@ def deliver(root, side, consumer_pid=None, launch_app=None, carried=None):
         raise RuntimeError('requires root on Linux x86_64')
     if root.parent != Path('/run') or not re.fullmatch('dosplex-trial-[a-f0-9]{32}', root.name):
         raise ValueError('unexpected trial path')
-    if side not in ('left', 'right'):
+    if side not in SIDES:
         raise ValueError('invalid side')
     for p in (root, root/'transaction.json', root/'sides', root/'sides'/side, root/'sides'/side/'session.json'):
         st = p.lstat()
@@ -917,7 +920,7 @@ if __name__=='__main__':
     elif not helper_operation(sys.argv[1:]):
         parser=argparse.ArgumentParser(description=__doc__)
         parser.add_argument('--root',type=Path,required=True)
-        parser.add_argument('--side',choices=('left','right'),required=True)
+        parser.add_argument('--side',choices=SIDES,required=True)
         parser.add_argument('--consumer-pid',type=int,help='exact existing game process in the assigned side unit')
         parser.add_argument('--launch-app',type=int,help='request game launch in the validated side; no input delivery in this call')
         args=parser.parse_args()

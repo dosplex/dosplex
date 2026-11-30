@@ -47,6 +47,7 @@ libexec/native-output-delivery.py        packaging/steamos/session/native-output
 libexec/native-output-watch.py           packaging/steamos/session/native-output-watch.py
 libexec/native-ownership.py              packaging/steamos/session/native-ownership.py
 libexec/native-pads.py                   packaging/steamos/session/native-pads.py
+libexec/native-receiver-watch.py         packaging/steamos/session/native-receiver-watch.py
 libexec/native-routing.py                packaging/steamos/session/native-routing.py
 libexec/native-slot-guard.py             packaging/steamos/session/native-slot-guard.py
 libexec/native-steam-controller-gate.py  packaging/steamos/session/native-steam-controller-gate.py
@@ -73,6 +74,9 @@ share/dosplex/panel/logic.mjs            packaging/steamos/panel/logic.mjs
 # The icon of the application entry and of the launcher on the main user's desktop.
 share/dosplex/icons/dosplex.png          packaging/steamos/icons/dosplex.png
 share/dosplex/icons/dosplex.svg          packaging/steamos/icons/dosplex.svg
+# The visual installer (the window; `dosplex setup-backend` does the work) and the image it shows.
+bin/dosplex-setup                        packaging/steamos/dosplex-setup.py
+share/dosplex/setup/discord-qr.png       packaging/setup/discord-qr.png
 
 # Not listed here, because they are not files of the repository: the compositor, the private libraries and what is
 # built from Gamescope (lib/libVkLayer_FROG_gamescope_wsi_x86_64.so and its manifest, share/vulkan/implicit_layer.d/).

@@ -47,6 +47,9 @@ KNOWN = {
     ('packaging/steamos/dosplex-panel-launch.py', 'https://'): (INTERNET, 'the address that sender would use'),
     ('packaging/steamos/panel/Help.qml', 'XMLHttpRequest'):
         (LOCAL, 'Help reads a chapter of the manual from the release\'s own folder, as file://'),
+    ('packaging/steamos/dosplex-setup.py', 'https://'):
+        (NOTHING, 'the Discord address the visual installer shows as text and as a QR image. The program fetches '
+                  'nothing; the Open Discord button hands the address to the person\'s own browser when they press it'),
     ('packaging/steamos/icons/dosplex.svg', 'http://'):
         (NOTHING, 'the XML namespace name of the SVG image; nothing fetches it'),
     ('packaging/steamos/session/native-pads.py', 'http://'):

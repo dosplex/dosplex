@@ -196,16 +196,19 @@ class SwapChoiceTests(unittest.TestCase):
         members = re.findall(r'^\s+MODAL_ACTION_([A-Z0-9_]+)', enum, re.M)
         # Guest's two moves are appended after everything that was published before them.
         self.assertEqual(members[members.index('CLAIM_DEVICE'):][:2], ['CLAIM_DEVICE', 'RELEASE_DEVICE'])
-        # The FPS counter's four (T-434) come after those, and nothing is inserted before them.
-        self.assertEqual(members[-11:-7], ['FPS_OFF', 'FPS_ON', 'FPS_FRAMETIME', 'PERF_RECORD'])
+        # The five of QuadPlex (the quad, Player 3's and Player 4's full screens, and the two Devices buttons for them)
+        # are appended after everything that was published before them.
+        self.assertEqual(members[-5:], ['QUAD', 'SINGLE_PLAYER3', 'SINGLE_PLAYER4', 'DEVICE_SIDE3', 'DEVICE_SIDE4'])
+        # The FPS counter's four (T-434) come after Guest's two, and nothing is inserted before them.
+        self.assertEqual(members[-16:-12], ['FPS_OFF', 'FPS_ON', 'FPS_FRAMETIME', 'PERF_RECORD'])
         # Main's two brightness steps (T-436) are appended after those.
-        self.assertEqual(members[-7:-5], ['BRIGHTNESS_DOWN', 'BRIGHTNESS_UP'])
+        self.assertEqual(members[-12:-10], ['BRIGHTNESS_DOWN', 'BRIGHTNESS_UP'])
         # The Zoom button is appended after those, and Guest full screen after it.
-        self.assertEqual(members[-5:-3], ['SCALE_ZOOM', 'SINGLE_GUEST'])
+        self.assertEqual(members[-10:-8], ['SCALE_ZOOM', 'SINGLE_GUEST'])
         # Forgetting a controller that is off is appended after those.
-        self.assertEqual(members[-3], 'FORGET_DEVICE')
+        self.assertEqual(members[-8], 'FORGET_DEVICE')
         # Help and Feedback, which open the panel, are appended after that.
-        self.assertEqual(members[-2:], ['HELP', 'FEEDBACK'])
+        self.assertEqual(members[-7:-5], ['HELP', 'FEEDBACK'])
         self.assertEqual(members.index('FPS_OFF'), members.index('RELEASE_DEVICE') + 1)
         self.assertLess(members.index('RESOLUTION_1_1'), members.index('CLAIM_DEVICE'))
 

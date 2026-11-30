@@ -287,6 +287,18 @@ class GuestClaimTests(unittest.TestCase):
             self.assertEqual([run.inventory.owner(k) for k in (MAIN_PAD, GUEST_PAD, ASLEEP_PAD)],
                              ['main', 'guest', 'unassigned'])
 
+    def test_with_two_players_a_controller_saved_for_player_3_is_free_to_claim(self):
+        # After a QuadPlex session the record still says player3; two players have no Player 3, so the routing leaves
+        # it unassigned and Guest must be able to claim it (Steam Deck, 2026-11-28).
+        with Run() as run:
+            run.inventory.add(MAIN_PAD, 'Main controller', 'main')
+            run.inventory.add(GUEST_PAD, 'Guest controller', 'guest')
+            run.inventory.add(FREE_PAD, 'Player 3 controller', 'player3')
+            origin = run.open_devices('guest')
+            run.click(row_button(origin, 1, wide=True))
+            run.wait_until(lambda: run.inventory.owner(FREE_PAD) == 'guest', 'Claim of a Player 3 controller wrote nothing')
+            run.logged('Devices: Claimed. A game that is already running may need a restart to see it.')
+
     def test_a_claim_is_written_at_once_with_no_preview_to_confirm(self):
         with Run() as run:
             self.inventory(run)

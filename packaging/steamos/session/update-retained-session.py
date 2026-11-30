@@ -36,6 +36,7 @@ def compositor_flags(tx):
     """The compositor's flags for this session: the product's, and the test hooks when the session asked for them."""
     flags = list(COMPOSITOR_FLAGS)
     if tx.get('test_hooks'): flags.insert(flags.index('-s') + 1, TEST_HOOK_FLAG)
+    if tx.get('quad_users'): flags.append('--quadplex')      # a QuadPlex session keeps its mode across an update
     return tuple(flags)
 
 
@@ -73,6 +74,7 @@ RETAINED_FILES = {
     'dosplex-power-guard.py': 'bundle/libexec/dosplex-power-guard.py',
     'native-output-delivery.py': 'native-output-delivery.py',
     'native-output-watch.py': 'native-output-watch.py',
+    'native-receiver-watch.py': 'bundle/libexec/native-receiver-watch.py',
 }
 
 
@@ -136,6 +138,8 @@ def start_compositor(root, tx, *, session_script=None, seconds=None):
     if tx.get('test_hooks'):
         # A root-owned program put here later runs instead of systemctl (see dosplex-power-action).
         env['DOSPLEX_POWER_COMMAND'] = str(root/'control/power-command')
+    if tx.get('quad_users'):
+        env['DOSPLEX_SIDE3_USER'], env['DOSPLEX_SIDE4_USER'] = tx['quad_users']
     if layout == 'single':
         env['DOSPLEX_GUEST_PRELOGIN'] = '1'      # Guest's side starts asleep, so that its session file exists
     if tx.get('native_relay_unit') or tx.get('native_capture_router_unit'):
@@ -184,6 +188,25 @@ def start_compositor(root, tx, *, session_script=None, seconds=None):
 
 
 
+def start_watchers(root, tx):
+    """Start the watchers a trial journaled again, after the compositor they are bound to was started again.
+
+    The output watcher runs from the trial's own copy. The receiver watcher (native-receiver-watch.py) runs from the
+    bundle, where the bootstrap started it; a trial that started without one has no journal field and gets none.
+    """
+    for field, name, script, what in (
+            ('native_output_unit', 'dosplex-native-output-', root/'native-output-watch.py', 'output watcher'),
+            ('native_receiver_watch_unit', 'dosplex-native-receiver-watch-',
+             root/'bundle/libexec/native-receiver-watch.py', 'receiver watcher')):
+        watcher = tx.get(field)
+        if watcher:
+            if watcher != name + tx['id'] + '.service':
+                raise RuntimeError('unexpected ' + what)
+            subprocess.run(['systemd-run','--quiet','--collect','--service-type=exec','--unit='+watcher,
+                '--property=BindsTo='+tx['unit'],'--property=KillMode=control-group',*SERVICE_RESTART,
+                '--','/usr/bin/python3',str(script),'--root',str(root)],check=True,timeout=15)
+
+
 def main(root, staging, update_native=False, game_store=None):
     if os.geteuid() != 0 or root.parent != Path('/run') or not re.fullmatch('dosplex-trial-[a-f0-9]{32}', root.name):
         raise RuntimeError('requires exact root trial')
@@ -225,7 +248,7 @@ def main(root, staging, update_native=False, game_store=None):
     save()
     units = []
     pids = []
-    for side in ('left', 'right'):
+    for side in ('left', 'right', 'side3', 'side4'):
         path = root / 'sides' / side / 'session.json'
         if not path.exists(): continue
         session = json.loads(path.read_text())
@@ -279,13 +302,7 @@ def main(root, staging, update_native=False, game_store=None):
     spec = importlib.util.spec_from_file_location('trial', root / 'root-session-trial.py')
     trial = importlib.util.module_from_spec(spec); spec.loader.exec_module(trial)
     tx['presentation'] = trial.present_window(tx['main_user'], set())
-    watcher = tx.get('native_output_unit')
-    if watcher:
-        if watcher != 'dosplex-native-output-' + tx['id'] + '.service':
-            raise RuntimeError('unexpected output watcher')
-        subprocess.run(['systemd-run','--quiet','--collect','--service-type=exec','--unit='+watcher,
-            '--property=BindsTo='+tx['unit'],'--property=KillMode=control-group',*SERVICE_RESTART,
-            '--','/usr/bin/python3',str(root/'native-output-watch.py'),'--root',str(root)],check=True,timeout=15)
+    start_watchers(root, tx)
     if tx.get('controller_broker_unit'):
         subprocess.run(['/usr/bin/python3',str(root/'controller-tools/start-controller-trial.py'),
             '--root',str(root),'--staging',str(root/'controller-tools')],check=True,timeout=20)

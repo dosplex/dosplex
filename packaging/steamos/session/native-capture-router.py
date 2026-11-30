@@ -45,13 +45,32 @@ def select_endpoint(runtime,request,deck_side,external_side):
     raise ValueError('invalid capture request')
 
 
+# The sides that can own a controller (native-ownership.SIDES); side3 and side4 exist only in QuadPlex (experimental).
+SIDES=('left','right','side3','side4')
+
+
+def shown_side(data):
+    """The side of the one session that has the whole screen, or None while several are shown.
+
+    Main's single layout shows Main. In QuadPlex (experimental) a player can have the whole screen too: the layouts
+    guest, player3 and player4. Menus and the capture of every controller belong to that side then."""
+    primary=data.get('primary_side')
+    if primary not in ('left','right'):return None
+    layout=data.get('layout')
+    if layout=='single':return primary
+    if 'side3' in data or layout in ('quad','player3','player4'):
+        if layout=='guest':return 'right' if primary=='left' else 'left'
+        if layout=='player3':return 'side3'
+        if layout=='player4':return 'side4'
+    return None
+
 def read_status(path,now):
     """A slot's status and whether it is fresh. A relay that restarts leaves a stale, missing or unreadable one."""
     try:value=json.loads(path.read_text())
     except (OSError,ValueError):return None,False
     if not isinstance(value,dict):return None,False
     updated=value.get('updated')
-    fresh=(value.get('routing_version')==1 and value.get('side') in ('left','right','unassigned')
+    fresh=(value.get('routing_version')==1 and value.get('side') in SIDES+('unassigned',)
            and isinstance(updated,(int,float)) and 0<=now-updated<2)
     return value,fresh
 
@@ -63,7 +82,7 @@ def possible_sides(runtime,kind,value):
         plan=json.loads((runtime.parent/'bundle/libexec'/('native-'+kind+'-plan.json')).read_text())
         sides.add(plan.get('routing_side',plan.get('side')))
     except (OSError,ValueError,AttributeError):pass
-    return {side for side in sides if side in ('left','right','unassigned')}
+    return {side for side in sides if side in SIDES+('unassigned',)}
 
 
 RELAY_NODE=re.compile('/dev/dosplex-hid-[a-f0-9]{32}')
@@ -95,13 +114,15 @@ def capture_requests(runtime,request,deck_side,external_side,kinds=('deck','cont
         reads=[read_status(path,time.time()) for path in statuses]
         if explicit or all(value is not None and value.get('routing_version')==1 for value,_ in reads):
             side=request.decode().removeprefix('CAPTURE ')
-            if side not in ('left','right'):raise ValueError('invalid capture side')
+            if side not in SIDES:raise ValueError('invalid capture side')
             state=json.loads((runtime/'state.json').read_text())
-            single=state.get('layout')=='single' and side==state.get('primary_side')
+            single=shown_side(state) is not None and side==shown_side(state)
             result=[]
             for kind,(value,fresh) in zip(kinds,reads):
                 if fresh:
-                    if value['side']==side or (single and value['side'] in ('left','right')):
+                    # On a full screen the shown player's menu takes every controller but Main's, unless it is Main's.
+                    if value['side']==side or (single and value['side'] in SIDES and
+                            (value['side']!=state.get('primary_side') or side==state.get('primary_side'))):
                         result.append((runtime/('native-'+kind+'-capture.sock'),('CAPTURE '+value['side']).encode()))
                     continue
                 # No fresh status: that relay is down or restarting. If its node is gone too, nobody can read through
@@ -109,7 +130,7 @@ def capture_requests(runtime,request,deck_side,external_side,kinds=('deck','cont
                 # (fail closed) only if it may belong to this side, or if its side is unknown.
                 if not relay_present(runtime,kind,dev):continue
                 sides=possible_sides(runtime,kind,value)
-                if not sides or side in sides or (single and sides&{'left','right'}):
+                if not sides or side in sides or (single and sides&set(SIDES)):
                     raise ValueError('native routing status is stale')
             return result
     if explicit:raise ValueError('enrolled native slots need valid capture routing status')

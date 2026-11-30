@@ -23,6 +23,7 @@
 #include <sys/mman.h>
 #include <sys/random.h>
 #include <sys/ioctl.h>
+#include <sys/sysmacros.h>
 #include <sys/socket.h>
 #include <dirent.h>
 #ifdef HAVE_LIBEI
@@ -496,10 +497,16 @@ static const char *session_script_path(void) {
 }
 
 /* Physical side placement */
-enum side_id { SIDE_LEFT, SIDE_RIGHT };
+enum side_id { SIDE_LEFT, SIDE_RIGHT, SIDE_SIDE3, SIDE_SIDE4 };
+/* QuadPlex (--quadplex): SIDE_SIDE3 and SIDE_SIDE4 exist only in that mode, as Guest-role sides in the bottom
+ * quadrants. Without the flag only SIDE_LEFT and SIDE_RIGHT are ever used. */
+#define SIDE_COUNT_MAX 4
 
 /* Logical user role */
-enum side_role { SIDE_ROLE_PRIMARY, SIDE_ROLE_GUEST };
+/* SIDE_ROLE_PLAYER3 and SIDE_ROLE_PLAYER4 are the compositor's own notion for side3 and side4 (QuadPlex). They are
+ * everything Guest is, as far as isolation goes (the session's DOSPLEX_SIDE_ROLE is still `guest`, see side_role_name),
+ * and everything that tests for Main tests SIDE_ROLE_PRIMARY, so they get Guest's rules without further ado. */
+enum side_role { SIDE_ROLE_PRIMARY, SIDE_ROLE_GUEST, SIDE_ROLE_PLAYER3, SIDE_ROLE_PLAYER4 };
 
 struct logical_output_contract {
     char name[32];
@@ -531,6 +538,9 @@ enum layout_mode {
     LAYOUT_SPLIT_VERTICAL,
     LAYOUT_SPLIT_HORIZONTAL,
     LAYOUT_SINGLE_GUEST,
+    LAYOUT_QUAD, /* --quadplex only: four equal quadrants */
+    LAYOUT_SINGLE_PLAYER3, /* --quadplex only: Player 3 (side3) has the whole screen */
+    LAYOUT_SINGLE_PLAYER4, /* --quadplex only: Player 4 (side4) has the whole screen */
 };
 
 enum input_route_mode {
@@ -538,6 +548,8 @@ enum input_route_mode {
     INPUT_ROUTE_LEFT,
     INPUT_ROUTE_BOTH,
     INPUT_ROUTE_RIGHT,
+    INPUT_ROUTE_SIDE3, /* --quadplex only, controllers only: Player 3's (side3's) */
+    INPUT_ROUTE_SIDE4, /* --quadplex only, controllers only: Player 4's (side4's) */
 };
 
 enum output_scale_mode {
@@ -650,6 +662,13 @@ enum modal_action {
     /* Help and Feedback open the panel (ADR-026), appended for the same reason. */
     MODAL_ACTION_HELP,
     MODAL_ACTION_FEEDBACK,
+    /* QuadPlex: back to the four quadrants, a full screen for Player 3 or Player 4, and the Devices tab's buttons for
+     * them, appended for the same reason. */
+    MODAL_ACTION_QUAD,
+    MODAL_ACTION_SINGLE_PLAYER3,
+    MODAL_ACTION_SINGLE_PLAYER4,
+    MODAL_ACTION_DEVICE_SIDE3,
+    MODAL_ACTION_DEVICE_SIDE4,
 };
 
 /* Per-side UI element region */
@@ -916,6 +935,10 @@ struct side_ctx {
     /* The menu hint (render_menu_hint): where this side is on the way to showing it once, and since when. */
     int hint_phase;
     struct timespec hint_since;
+    /* The "<Name>'s menu is open" note (menu_busy_*): whose menu this player was refused, and since when. */
+    bool busy_active;
+    enum side_role busy_owner_role;
+    struct timespec busy_since;
     int activity; /* 0 active, 1 standby, 2 off; device ownership is retained. */
     struct auth_job *auth;
     bool auth_error;
@@ -1144,6 +1167,7 @@ struct dosplex_config {
     bool allow_power;             /* --allow-power: Sleep, Restart and Shut down act */
     enum boots_into boots_into;   /* --boots-into=steamos|dosplex: what the next boot is, for the confirmations */
     enum idle_policy idle_policy; /* --idle-policy=none|dim */
+    bool quadplex;                /* --quadplex: four players, one per quadrant (experimental); off, two sides as always */
     bool host_keyboards;          /* --host-keyboards: keyboards that are neither libinput nor X11 devices count as menu controls */
     const char *audio_router;     /* --audio-router, else DOSPLEX_AUDIO_ROUTER: the audio helper; NULL, no audio */
     const char *power_command;    /* DOSPLEX_POWER_COMMAND, only with --test-hooks: the power helper runs it instead of systemctl */
@@ -1163,6 +1187,7 @@ enum {
     OPT_IDLE_POLICY,
     OPT_HOST_KEYBOARDS,
     OPT_AUDIO_ROUTER,
+    OPT_QUADPLEX,
 };
 
 static const struct option dosplex_long_options[] = {
@@ -1172,6 +1197,7 @@ static const struct option dosplex_long_options[] = {
     {"idle-policy", required_argument, NULL, OPT_IDLE_POLICY},
     {"host-keyboards", no_argument, NULL, OPT_HOST_KEYBOARDS},
     {"audio-router", required_argument, NULL, OPT_AUDIO_ROUTER},
+    {"quadplex", no_argument, NULL, OPT_QUADPLEX},
     {"help", no_argument, NULL, 'h'},
     {NULL, 0, NULL, 0},
 };
@@ -1199,6 +1225,10 @@ static void dosplex_usage(FILE *out, const char *prog) {
         "                        menu controls (default off; X11 keyboards never count)\n"
         "  --audio-router=PATH   audio helper; without one audio is unavailable\n"
         "                        (default: $DOSPLEX_AUDIO_ROUTER; an empty PATH turns audio off)\n"
+        "  --quadplex            experimental: four players, one in each quadrant of the screen (Main, Guest, then\n"
+        "                        the accounts of $DOSPLEX_SIDE3_USER and $DOSPLEX_SIDE4_USER, default guest2 and\n"
+        "                        guest3); it starts in the quad, and Side by side or Top / bottom show Main and\n"
+        "                        Guest only (default off)\n"
         "  -h, --help            show this text\n",
         prog);
 }
@@ -1249,6 +1279,7 @@ static enum config_status dosplex_config_parse(struct dosplex_config *config,
                 break;
             case OPT_HOST_KEYBOARDS: config->host_keyboards = true; break;
             case OPT_AUDIO_ROUTER: config->audio_router = optarg[0] ? optarg : NULL; break;
+            case OPT_QUADPLEX: config->quadplex = true; break;
             case 'h': dosplex_usage(stdout, argv[0]); return CONFIG_EXIT_OK;
             default: dosplex_usage(stderr, argv[0]); return CONFIG_EXIT_ERROR;
         }
@@ -1276,6 +1307,87 @@ struct audio_device_choice {
     char label[256];
 };
 
+/* === Power button === */
+/* The Deck's power button, read by the compositor itself while DosPlex runs (C-09). Stock SteamOS runs
+ * `steam steam://shortpowerpress` from the host, which cannot reach Main's nested Steam. A press shorter than
+ * POWER_LONG_PRESS_SECONDS puts the machine to sleep, as Sleep in Main's menu does; a press held that long opens
+ * Main's menu on the Session tab, from a timer, while the button is still held. The functions below do no I/O. */
+#define POWER_LONG_PRESS_SECONDS 1.0
+#define POWER_QUIET_SECONDS 3.0        /* presses this soon after a resume or a started suspend are ignored */
+#define POWER_RESUME_JUMP_SECONDS 1.0  /* a larger change of CLOCK_BOOTTIME minus CLOCK_MONOTONIC is a resume */
+
+enum power_press { POWER_PRESS_NONE, POWER_PRESS_SHORT, POWER_PRESS_LONG };
+enum power_quiet_why { POWER_QUIET_NONE, POWER_QUIET_RESUME, POWER_QUIET_SUSPEND };
+
+struct power_button_state {
+    bool have_offset;
+    double offset;             /* boottime minus monotonic at the last event */
+    double quiet_until;        /* monotonic seconds */
+    enum power_quiet_why quiet_why;
+    bool down;
+    bool ignored;              /* this press began inside a quiet time */
+    enum power_quiet_why ignored_why;
+    bool long_fired;
+    double pressed_at;
+};
+
+/* Feed the two clocks at each event. Monotonic time stops while the machine sleeps and boottime does not, so
+ * their difference grows by the time slept. Returns true when this reading shows a resume. */
+static bool power_button_clock(struct power_button_state *st, double boottime, double monotonic) {
+    double offset = boottime - monotonic;
+    bool resumed = st->have_offset && offset - st->offset > POWER_RESUME_JUMP_SECONDS;
+    st->have_offset = true;
+    st->offset = offset;
+    if (resumed) {
+        st->quiet_until = monotonic + POWER_QUIET_SECONDS;
+        st->quiet_why = POWER_QUIET_RESUME;
+    }
+    return resumed;
+}
+
+/* The compositor itself started a suspend: the press that wakes the machine must not put it back to sleep. */
+static void power_button_suspend_started(struct power_button_state *st, double monotonic) {
+    st->quiet_until = monotonic + POWER_QUIET_SECONDS;
+    st->quiet_why = POWER_QUIET_SUSPEND;
+}
+
+/* A key event of KEY_POWER: value 1 press, 0 release, 2 repeat. A press returns NONE; its caller arms the long
+ * press timer unless st->ignored. A release returns SHORT for a press that ended before the long press time. */
+static enum power_press power_button_event(struct power_button_state *st, int value, double monotonic) {
+    if (value == 1) {
+        if (st->down) return POWER_PRESS_NONE;
+        st->down = true;
+        st->long_fired = false;
+        st->pressed_at = monotonic;
+        st->ignored = monotonic < st->quiet_until;
+        st->ignored_why = st->ignored ? st->quiet_why : POWER_QUIET_NONE;
+        return POWER_PRESS_NONE;
+    }
+    if (value != 0 || !st->down) return POWER_PRESS_NONE;
+    st->down = false;
+    if (st->ignored || st->long_fired) return POWER_PRESS_NONE;
+    if (monotonic - st->pressed_at < POWER_LONG_PRESS_SECONDS) return POWER_PRESS_SHORT;
+    st->long_fired = true;   /* the timer was late; the press was held long enough */
+    return POWER_PRESS_LONG;
+}
+
+/* The long press timer fired. Returns LONG once for a press that is still held. */
+static enum power_press power_button_timer(struct power_button_state *st, double monotonic) {
+    if (!st->down || st->ignored || st->long_fired) return POWER_PRESS_NONE;
+    if (monotonic - st->pressed_at < POWER_LONG_PRESS_SECONDS - 1e-6) return POWER_PRESS_NONE;
+    st->long_fired = true;
+    return POWER_PRESS_LONG;
+}
+/* === End of power button === */
+
+#define POWER_BUTTON_DEVICES_MAX 4
+struct power_button_device {
+    int fd;
+    struct wl_event_source *source;
+    struct compositor *comp;
+    char path[64];
+};
+
 struct compositor {
     struct dosplex_config config;
     struct wl_display *display;
@@ -1286,19 +1398,17 @@ struct compositor {
     struct wlr_scene *scene;
     struct wlr_seat *seat_primary;
     struct wlr_seat *seat_guest;
+    struct wlr_seat *seat_side3; /* --quadplex only */
+    struct wlr_seat *seat_side4; /* --quadplex only */
 
     /* DRM session (used only for DRM backend) */
     struct wlr_session *session;
     struct wlr_device *gpu_device;
 
-    /* Side contexts */
+    /* Who may connect to the Wayland socket */
+    struct wl_listener client_created;
 
-    /* HUD overlay */
-    struct wlr_surface *hud_surface;
-    struct wlr_scene_tree *hud_scene_tree;
-    struct wl_listener hud_surface_destroy;
-    bool hud_surface_destroy_armed;
-    enum side_id hud_target_side;
+    /* Side contexts */
 
     /* Dynamic Input Routing */
     int hud_ipc_server_fd;
@@ -1311,6 +1421,9 @@ struct compositor {
 
     struct side_ctx left;
     struct side_ctx right;
+    struct side_ctx side3; /* --quadplex only: bottom left */
+    struct side_ctx side4; /* --quadplex only: bottom right */
+    bool quadplex;
     enum side_id primary_side_id;
     enum side_id guest_side_id;
     enum side_id guest_physical_side;
@@ -1321,16 +1434,16 @@ struct compositor {
     enum output_scale_mode output_scale_mode;
     bool management_overlay_visible;
     int overlay_tab;
-    int overlay_device_page[2]; /* Devices tab page of each menu owner, by side. */
+    int overlay_device_page[SIDE_COUNT_MAX]; /* Devices tab page of each menu owner, by side id. */
     int overlay_focus;
     int audio_kind, audio_page, audio_count;
     unsigned audio_revision;
     struct audio_device_choice audio_devices[128];
-    char audio_selected[2][2][256];
-    char audio_state[2][2][24];
+    char audio_selected[SIDE_COUNT_MAX][2][256]; /* by side id, then output or input */
+    char audio_state[SIDE_COUNT_MAX][2][24];
     char audio_message[256];
     char audio_mix_mode[16], audio_mix_effective[16], audio_separation[16];
-    bool audio_joined[2];
+    bool audio_joined[SIDE_COUNT_MAX]; /* by side id */
     pid_t audio_pid;
     int audio_fd, audio_ticks, audio_refresh_ticks;
     char audio_response[140000];
@@ -1367,9 +1480,9 @@ struct compositor {
     char closing_notice[16];
     struct wl_event_source *closing_timer;
     /* The menu hint: on or off for this run, its two times, and which player has opened the menu with the chord
-     * before ([0] Main, [1] Guest; kept in the controller directory, so an uninstall forgets it). */
-    bool menu_hint_on, menu_hint_learned[2];
-    int menu_hint_delay_ms, menu_hint_show_ms;
+     * before ([0] Main, [1] Guest, [2] Player 3, [3] Player 4; kept in the controller directory, so an uninstall forgets it). */
+    bool menu_hint_on, menu_hint_learned[SIDE_COUNT_MAX];
+    int menu_hint_delay_ms, menu_hint_show_ms, menu_busy_show_ms;
     char power_pid_action[16];
     char power_message[96];
     pid_t power_pid;
@@ -1409,6 +1522,7 @@ struct compositor {
 
     /* Auth polling */
     struct wl_event_source *auth_poll_timer;
+    struct wl_event_source *menu_busy_timer;   /* takes the "menu is open" note down (menu_busy_tick) */
     struct wl_event_source *auto_login_timer;
     /* Draws the "Starting Steam…" screens again while a bar still moves (start_progress_arm). */
     struct wl_event_source *start_progress_timer;
@@ -1494,6 +1608,7 @@ struct compositor {
     struct wl_listener new_pointer_constraint;
     struct wl_listener pointer_focus_primary;
     struct wl_listener pointer_focus_guest;
+    struct wl_listener pointer_focus_extra[2]; /* side3's and side4's seats, --quadplex only */
     bool pointer_listeners_armed;
     /* The side that the shared pointer, the one a device that follows the cursor carries from side to
      * side, was last over; NULL before it moves. See pointer_motion_to(). */
@@ -1531,16 +1646,18 @@ struct compositor {
     struct wl_listener backend_destroy;
     struct wl_listener new_xdg_surface;
     struct wlr_keyboard *keyboard;
-    struct wlr_keyboard remote_keyboards[2];
-    /* What a seat holds while no physical keyboard is assigned to it: [0] seat0, [1] seat1. */
-    struct wlr_keyboard placeholder_keyboards[2];
+    struct wlr_keyboard remote_keyboards[SIDE_COUNT_MAX];
+    /* What a seat holds while no physical keyboard is assigned to it: [0] seat0, [1] seat1, then side3's and
+     * side4's seats in QuadPlex (see seat_slot). */
+    struct wlr_keyboard placeholder_keyboards[SIDE_COUNT_MAX];
     struct wlr_input_device *keyboard_device;
-    struct wlr_surface *kbd_focus_surface_primary;
-    struct wl_listener kbd_focus_surface_destroy_primary;
-    bool kbd_focus_surface_destroy_armed_primary;
-    struct wlr_surface *kbd_focus_surface_guest;
-    struct wl_listener kbd_focus_surface_destroy_guest;
-    bool kbd_focus_surface_destroy_armed_guest;
+    /* The surface that has each seat's keyboard focus, by seat slot, and the listener that notices its end. */
+    struct kbd_focus_slot {
+        struct compositor *comp;
+        struct wlr_surface *surface;
+        struct wl_listener destroy;
+        bool armed;
+    } kbd_focus[SIDE_COUNT_MAX];
     bool remote_pressed_keys[KEY_MAX + 1];
     bool remote_overlay_wait_neutral;
     bool remote_pressed_buttons[KEY_MAX + 1];
@@ -1561,10 +1678,22 @@ struct compositor {
     struct wl_event_source *primary_input_client_source;
     char primary_input_buf[2048];
     size_t primary_input_buf_len;
+
+    /* The power button (C-09): devices read directly, the classifier state and the long press timer. */
+    struct power_button_device power_button_devices[POWER_BUTTON_DEVICES_MAX];
+    int power_button_device_count;
+    struct power_button_state power_button;
+    struct wl_event_source *power_button_timer;
 };
 
 static const char *side_name(enum side_id id) {
-    return id == SIDE_LEFT ? "left" : "right";
+    switch (id) {
+    case SIDE_LEFT: return "left";
+    case SIDE_SIDE3: return "side3";
+    case SIDE_SIDE4: return "side4";
+    case SIDE_RIGHT:
+    default: return "right";
+    }
 }
 
 /* Forward declarations */
@@ -1573,6 +1702,7 @@ static void focus_app_surface(struct compositor *comp, struct wlr_surface *surfa
 static void focus_known_side_surface(struct compositor *comp, struct side_ctx *ctx,
         struct wlr_surface *surface, struct wlr_keyboard *kb);
 static void launch_side_session(struct side_ctx *ctx, const char *username);
+static const char *side_account_name(struct side_ctx *ctx);
 static void configure_side_windows(struct compositor *comp, struct side_ctx *ctx);
 static void side_set_desktop_scale(struct side_ctx *ctx, int scale_milli);
 static bool handle_primary_input_command(struct compositor *comp, char *line);
@@ -1593,6 +1723,7 @@ static void pointer_release_remote_buttons(struct compositor *comp, struct side_
 static void pointer_rehome_after_layout(struct compositor *comp);
 static void eis_side_drop(struct side_ctx *side, const char *why);
 
+/* The role the session scripts know: Player 3 and Player 4 are `guest` there (same isolation as Guest). */
 static const char *side_role_name(enum side_role role) {
     return role == SIDE_ROLE_PRIMARY ? "primary" : "guest";
 }
@@ -1708,7 +1839,59 @@ static enum side_id parse_side_id_env(const char *value, enum side_id fallback) 
 }
 
 static struct side_ctx *compositor_side_by_id(struct compositor *comp, enum side_id id) {
-    return id == SIDE_LEFT ? &comp->left : &comp->right;
+    switch (id) {
+    case SIDE_LEFT: return &comp->left;
+    case SIDE_SIDE3: return &comp->side3;
+    case SIDE_SIDE4: return &comp->side4;
+    case SIDE_RIGHT:
+    default: return &comp->right;
+    }
+}
+
+/* The sides that exist: left and right, and side3 and side4 as well in QuadPlex. Every per-side operation
+ * that has to reach all of them loops over this. Fills `out` (room for SIDE_COUNT_MAX) and returns how many. */
+static size_t compositor_active_sides(struct compositor *comp, struct side_ctx *out[SIDE_COUNT_MAX]) {
+    size_t n = 0;
+    out[n++] = &comp->left;
+    out[n++] = &comp->right;
+    if (comp->quadplex) {
+        out[n++] = &comp->side3;
+        out[n++] = &comp->side4;
+    }
+    return n;
+}
+
+/* A side by its name in a command: left and right, and side3 and side4 in QuadPlex; NULL for anything else. */
+static struct side_ctx *side_by_name(struct compositor *comp, const char *name) {
+    if (!name) return NULL;
+    if (strcmp(name, "left") == 0) return &comp->left;
+    if (strcmp(name, "right") == 0) return &comp->right;
+    if (comp->quadplex && strcmp(name, "side3") == 0) return &comp->side3;
+    if (comp->quadplex && strcmp(name, "side4") == 0) return &comp->side4;
+    return NULL;
+}
+
+/* side3 and side4: the sides beyond Main and Guest. They are never Main, never the menu owner. */
+static bool side_id_is_extra(enum side_id id) {
+    return id == SIDE_SIDE3 || id == SIDE_SIDE4;
+}
+
+/* The role a side has: Main is the primary side, side3 and side4 are Player 3 and Player 4, the other is Guest. */
+static enum side_role side_role_for_id(const struct compositor *comp, enum side_id id) {
+    if (id == SIDE_SIDE3) return SIDE_ROLE_PLAYER3;
+    if (id == SIDE_SIDE4) return SIDE_ROLE_PLAYER4;
+    return comp->primary_side_id == id ? SIDE_ROLE_PRIMARY : SIDE_ROLE_GUEST;
+}
+
+/* What the menu calls a player, and the word a controller record, assignments.json and the control tools use for
+ * the same player (QuadPlex contract: main, guest, player3, player4, unassigned). */
+static const char *role_player_label(enum side_role role) {
+    return role == SIDE_ROLE_PRIMARY ? "Main" : role == SIDE_ROLE_PLAYER3 ? "Player 3" :
+        role == SIDE_ROLE_PLAYER4 ? "Player 4" : "Guest";
+}
+static const char *role_target_name(enum side_role role) {
+    return role == SIDE_ROLE_PRIMARY ? "main" : role == SIDE_ROLE_PLAYER3 ? "player3" :
+        role == SIDE_ROLE_PLAYER4 ? "player4" : "guest";
 }
 
 static struct side_ctx *primary_side(struct compositor *comp) {
@@ -1719,16 +1902,22 @@ static struct side_ctx *guest_side(struct compositor *comp) {
     return compositor_side_by_id(comp, comp->guest_side_id);
 }
 
-/* The one side a single layout shows: Main in Full screen, Guest in Guest full screen, NULL in a split. */
+/* The one side a single layout shows: Main in Full screen, Guest in Guest full screen, Player 3 or Player 4 in theirs
+ * (QuadPlex), NULL in a split or the quad. */
 static struct side_ctx *shown_side(struct compositor *comp) {
     if (comp->layout == LAYOUT_SINGLE) return primary_side(comp);
     if (comp->layout == LAYOUT_SINGLE_GUEST) return guest_side(comp);
+    if (comp->layout == LAYOUT_SINGLE_PLAYER3) return &comp->side3;
+    if (comp->layout == LAYOUT_SINGLE_PLAYER4) return &comp->side4;
     return NULL;
 }
 
 /* True when the side's picture is on the screen: both sides in a split, only the shown one in a single layout. */
 static bool side_is_shown(struct compositor *comp, const struct side_ctx *side) {
     struct side_ctx *shown = shown_side(comp);
+    if (!shown && comp->quadplex && comp->layout != LAYOUT_QUAD)
+        /* QuadPlex in Side by side or Top / bottom: Main and Guest share the screen, Player 3 and 4 wait in Standby. */
+        return side->id != SIDE_SIDE3 && side->id != SIDE_SIDE4;
     return !shown || shown == side;
 }
 
@@ -1759,16 +1948,43 @@ static void show_main_for_layout(struct compositor *comp) {
 }
 
 static void enter_guest_full_screen(struct compositor *comp);
+static void enter_player_full_screen(struct compositor *comp, struct side_ctx *player);
+static bool apply_layout_request(struct compositor *comp, enum layout_mode layout);
 
 static struct wlr_seat *seat_for_role(struct compositor *comp, enum side_role role) {
+    if (role == SIDE_ROLE_PLAYER3) return comp->seat_side3;
+    if (role == SIDE_ROLE_PLAYER4) return comp->seat_side4;
     return role == SIDE_ROLE_PRIMARY ? comp->seat_primary : comp->seat_guest;
 }
 
 static struct wlr_seat *seat_for_side(struct compositor *comp, enum side_id side) {
+    if (side == SIDE_SIDE3) return comp->seat_side3;
+    if (side == SIDE_SIDE4) return comp->seat_side4;
     return seat_for_role(comp, compositor_side_by_id(comp, side)->role);
 }
 
+/* The seats that exist, by slot: Main's seat0, Guest's seat1, then side3's and side4's in QuadPlex. */
+static size_t compositor_seats(struct compositor *comp, struct wlr_seat *out[SIDE_COUNT_MAX]) {
+    size_t n = 0;
+    out[n++] = comp->seat_primary;
+    out[n++] = comp->seat_guest;
+    if (comp->quadplex) {
+        out[n++] = comp->seat_side3;
+        out[n++] = comp->seat_side4;
+    }
+    return n;
+}
+
+static size_t seat_slot(struct compositor *comp, struct wlr_seat *seat) {
+    if (seat == comp->seat_guest) return 1;
+    if (comp->quadplex && seat == comp->seat_side3) return 2;
+    if (comp->quadplex && seat == comp->seat_side4) return 3;
+    return 0;
+}
+
 static struct side_ctx *side_for_role(struct compositor *comp, enum side_role role) {
+    if (role == SIDE_ROLE_PLAYER3) return &comp->side3;
+    if (role == SIDE_ROLE_PLAYER4) return &comp->side4;
     return role == SIDE_ROLE_PRIMARY ? primary_side(comp) : guest_side(comp);
 }
 
@@ -1790,6 +2006,12 @@ static const char *layout_mode_name(enum layout_mode layout) {
         return "horizontal";
     case LAYOUT_SINGLE_GUEST:
         return "guest";
+    case LAYOUT_SINGLE_PLAYER3:
+        return "player3";
+    case LAYOUT_SINGLE_PLAYER4:
+        return "player4";
+    case LAYOUT_QUAD:
+        return "quad";
     case LAYOUT_SINGLE:
     default:
         return "single";
@@ -1978,6 +2200,10 @@ static const char *input_route_mode_name(enum input_route_mode mode) {
         return "left";
     case INPUT_ROUTE_RIGHT:
         return "right";
+    case INPUT_ROUTE_SIDE3:
+        return "side3";
+    case INPUT_ROUTE_SIDE4:
+        return "side4";
     case INPUT_ROUTE_BOTH:
     default:
         return "both";
@@ -1991,6 +2217,14 @@ static bool input_route_mode_from_string(const char *value,
     }
     if (strcmp(value, "follow") == 0 || strcmp(value, "cursor") == 0) {
         *mode = INPUT_ROUTE_FOLLOW;
+        return true;
+    }
+    if (strcmp(value, "side3") == 0 || strcmp(value, "player3") == 0) {
+        *mode = INPUT_ROUTE_SIDE3;
+        return true;
+    }
+    if (strcmp(value, "side4") == 0 || strcmp(value, "player4") == 0) {
+        *mode = INPUT_ROUTE_SIDE4;
         return true;
     }
     if (strcmp(value, "left") == 0 || strcmp(value, "top") == 0 ||
@@ -2277,7 +2511,7 @@ static bool init_remote_keyboard(struct compositor *comp) {
         return true;
     }
 
-    for (size_t i = 0; i < 2; i++) {
+    for (size_t i = 0; i < SIDE_COUNT_MAX; i++) {
         wlr_keyboard_init(&comp->remote_keyboards[i], &remote_keyboard_impl,
             "dosplex-remote-keyboard");
         wlr_keyboard_init(&comp->placeholder_keyboards[i], &remote_keyboard_impl,
@@ -2298,7 +2532,7 @@ static bool init_remote_keyboard(struct compositor *comp) {
     }
 
     bool ok = true;
-    for (size_t i = 0; i < 2; i++) {
+    for (size_t i = 0; i < SIDE_COUNT_MAX; i++) {
         ok = wlr_keyboard_set_keymap(&comp->remote_keyboards[i], keymap) && ok;
         wlr_keyboard_set_repeat_info(&comp->remote_keyboards[i], 25, 400);
         ok = wlr_keyboard_set_keymap(&comp->placeholder_keyboards[i], keymap) && ok;
@@ -2350,49 +2584,33 @@ static void render_side_starting(struct compositor *comp, struct side_ctx *ctx, 
 static struct side_ctx *side_at_point(struct compositor *comp, int x, int y);
 static void write_runtime_state(struct compositor *comp);
 
-static void handle_kbd_focus_surface_destroy_primary(struct wl_listener *listener, void *data) {
-    struct compositor *comp = wl_container_of(listener, comp, kbd_focus_surface_destroy_primary);
-    wlr_log(WLR_INFO, "Primary keyboard focus surface destroyed");
-    comp->kbd_focus_surface_primary = NULL;
-    comp->kbd_focus_surface_destroy_armed_primary = false;
+static void handle_kbd_focus_surface_destroy(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct kbd_focus_slot *slot = wl_container_of(listener, slot, destroy);
+    wlr_log(WLR_INFO, "%s keyboard focus surface destroyed", slot == &slot->comp->kbd_focus[0] ? "Primary" :
+        slot == &slot->comp->kbd_focus[1] ? "Guest" : "Extra side");
+    slot->surface = NULL;
+    slot->armed = false;
 }
 
-static void handle_kbd_focus_surface_destroy_guest(struct wl_listener *listener, void *data) {
-    struct compositor *comp = wl_container_of(listener, comp, kbd_focus_surface_destroy_guest);
-    wlr_log(WLR_INFO, "Guest keyboard focus surface destroyed");
-    comp->kbd_focus_surface_guest = NULL;
-    comp->kbd_focus_surface_destroy_armed_guest = false;
+static struct wlr_surface *seat_kbd_focus_surface(struct compositor *comp, struct wlr_seat *seat) {
+    return comp->kbd_focus[seat_slot(comp, seat)].surface;
 }
 
 static void set_kbd_focus_surface(struct compositor *comp, struct wlr_seat *seat, struct wlr_surface *surface) {
     if (!comp || !seat) return;
-    
-    struct wlr_surface **focus_ptr;
-    struct wl_listener *listener_ptr;
-    bool *armed_ptr;
-    void (*handler)(struct wl_listener *, void *);
 
-    if (seat == comp->seat_primary) {
-        focus_ptr = &comp->kbd_focus_surface_primary;
-        listener_ptr = &comp->kbd_focus_surface_destroy_primary;
-        armed_ptr = &comp->kbd_focus_surface_destroy_armed_primary;
-        handler = handle_kbd_focus_surface_destroy_primary;
-    } else {
-        focus_ptr = &comp->kbd_focus_surface_guest;
-        listener_ptr = &comp->kbd_focus_surface_destroy_guest;
-        armed_ptr = &comp->kbd_focus_surface_destroy_armed_guest;
-        handler = handle_kbd_focus_surface_destroy_guest;
+    struct kbd_focus_slot *slot = &comp->kbd_focus[seat_slot(comp, seat)];
+    slot->comp = comp;
+    if (slot->armed) {
+        wl_list_remove(&slot->destroy.link);
+        slot->armed = false;
     }
-
-    if (*armed_ptr) {
-        wl_list_remove(&listener_ptr->link);
-        *armed_ptr = false;
-    }
-    *focus_ptr = surface;
+    slot->surface = surface;
     if (surface) {
-        listener_ptr->notify = handler;
-        wl_signal_add(&surface->events.destroy, listener_ptr);
-        *armed_ptr = true;
+        slot->destroy.notify = handle_kbd_focus_surface_destroy;
+        wl_signal_add(&surface->events.destroy, &slot->destroy);
+        slot->armed = true;
     }
 }
 
@@ -2402,7 +2620,7 @@ static void set_kbd_focus_surface(struct compositor *comp, struct wlr_seat *seat
  * loses all DOM focus (the Play button stays grey). */
 static struct wlr_keyboard *seat_placeholder_keyboard(struct compositor *comp, struct wlr_seat *seat) {
     if (!comp || !seat || !comp->remote_keyboard_initialized) return NULL;
-    return &comp->placeholder_keyboards[seat == comp->seat_primary ? 0 : 1];
+    return &comp->placeholder_keyboards[seat_slot(comp, seat)];
 }
 
 static void seat_ensure_keyboard(struct compositor *comp, struct wlr_seat *seat) {
@@ -2419,22 +2637,26 @@ static void side_ensure_app_keyboard_focus(struct compositor *comp, struct side_
  * placeholder and its application takes focus again, with no keys held. */
 static void assign_seat_keyboard(struct compositor *comp, struct wlr_seat *seat,
         struct wlr_keyboard *keyboard) {
-    struct wlr_seat *other = seat == comp->seat_primary ? comp->seat_guest : comp->seat_primary;
-    if (keyboard && other && wlr_seat_get_keyboard(other) == keyboard) {
-        wlr_seat_keyboard_notify_clear_focus(other);
-        set_kbd_focus_surface(comp, other, NULL);
-        wlr_seat_set_keyboard(other, seat_placeholder_keyboard(comp, other));
-        wlr_seat_set_keyboard(seat, keyboard);
-        side_ensure_app_keyboard_focus(comp, side_for_seat(comp, other));
-        return;
+    struct wlr_seat *seats[SIDE_COUNT_MAX];
+    size_t n_seats = compositor_seats(comp, seats);
+    for (size_t i = 0; i < n_seats; i++) {
+        struct wlr_seat *other = seats[i];
+        if (other == seat) continue;
+        if (keyboard && other && wlr_seat_get_keyboard(other) == keyboard) {
+            wlr_seat_keyboard_notify_clear_focus(other);
+            set_kbd_focus_surface(comp, other, NULL);
+            wlr_seat_set_keyboard(other, seat_placeholder_keyboard(comp, other));
+            wlr_seat_set_keyboard(seat, keyboard);
+            side_ensure_app_keyboard_focus(comp, side_for_seat(comp, other));
+            return;
+        }
     }
     wlr_seat_set_keyboard(seat, keyboard ? keyboard : seat_placeholder_keyboard(comp, seat));
 }
 
 static bool side_owns_keyboard_focus(struct compositor *comp, struct side_ctx *ctx) {
     if (!comp || !ctx) return false;
-    struct wlr_surface *focus = seat_for_side(comp, ctx->id) == comp->seat_primary ?
-        comp->kbd_focus_surface_primary : comp->kbd_focus_surface_guest;
+    struct wlr_surface *focus = seat_kbd_focus_surface(comp, seat_for_side(comp, ctx->id));
     return focus && side_has_app_for_surface(ctx, focus);
 }
 
@@ -2748,7 +2970,7 @@ static bool auth_spawn(struct auth_job *job, const char *action,
             setenv("DOSPLEX_RUNTIME_DIR", runtime_dir, 1);
         }
 
-        const char *side = ctx->id == SIDE_LEFT ? "left" : "right";
+        const char *side = side_name(ctx->id);
         /* Logout carries the identity observed by this compositor. */
         const char *instance = strcmp(action, "logout") == 0 ? job->instance : NULL;
         /* Secrets travel only through stdin, never argv or the environment. */
@@ -2847,6 +3069,7 @@ static void auto_login_side(struct side_ctx *ctx, const char *username) {
     /* Admission is serialized across both sides. Defer the second automatic
      * request instead of turning normal startup contention into an error. */
     if (ctx->comp->left.auth || ctx->comp->right.auth) return;
+    if (ctx->comp->quadplex && (ctx->comp->side3.auth || ctx->comp->side4.auth)) return;
 
     wlr_log(WLR_INFO, "Auto-login: attempting %s on %s side",
             username, side_name(ctx->id));
@@ -2867,10 +3090,16 @@ static int auto_login_timer_callback(void *data) {
     /* Auto-login guest user if in split mode, or once at start when Guest's side is to be ready but asleep
      * behind Main's full screen (DOSPLEX_GUEST_PRELOGIN). The supervisor keeps a Guest side in Full screen in
      * standby, so the login starts no Steam and shows nothing; the side's state file is what it gives. */
-    if (comp->layout != LAYOUT_SINGLE || comp->guest_prelogin) {
+    if (comp->layout != LAYOUT_SINGLE || comp->guest_prelogin || comp->quadplex) {
         const char *guest_user = getenv("DOSPLEX_RIGHT_USER");
         if (guest_user) auto_login_side(&comp->right, guest_user);
         if (comp->right.state != SIDE_GREETER) comp->guest_prelogin = false;
+    }
+
+    /* QuadPlex: the accounts of side3 and side4, by default guest2 and guest3, log in like Guest's. */
+    if (comp->quadplex) {
+        auto_login_side(&comp->side3, side_account_name(&comp->side3));
+        auto_login_side(&comp->side4, side_account_name(&comp->side4));
     }
 
     if (comp->auto_login_timer) {
@@ -2936,7 +3165,7 @@ static void launch_side_session(struct side_ctx *ctx, const char *username) {
         snprintf(ctx->launch_token + i * 2, 3, "%02x", random[i]);
     }
     ctx->supervisor_instance[0] = '\0';
-    const char *side_str = ctx->id == SIDE_LEFT ? "left" : "right";
+    const char *side_str = side_name(ctx->id);
     pid_t pid = fork();
     if (pid < 0) {
         wlr_log(WLR_ERROR, "fork failed for session launch");
@@ -3364,13 +3593,13 @@ static void side_apply_snapshot_scale(struct side_ctx *ctx, const struct session
  * changes nothing but the scale. */
 static void side_refresh_desktop_scale(struct side_ctx *ctx) {
     if (!ctx->comp->config.allow_nested_sessions) return;
-    int state_fd = open_side_state(ctx->id == SIDE_LEFT ? "left" : "right");
+    int state_fd = open_side_state(side_name(ctx->id));
     if (state_fd < 0) return;
     char buf[65537];
     ssize_t n = read(state_fd, buf, sizeof(buf) - 1);
     close(state_fd);
     struct session_snapshot snapshot;
-    if (n > 0 && decode_session_state(buf, (size_t)n, ctx->id == SIDE_LEFT ? "left" : "right", &snapshot)) {
+    if (n > 0 && decode_session_state(buf, (size_t)n, side_name(ctx->id), &snapshot)) {
         side_apply_snapshot_scale(ctx, &snapshot);
     }
 }
@@ -3379,7 +3608,7 @@ static void poll_side_state(struct compositor *comp, struct side_ctx *ctx) {
     if (!comp->config.allow_nested_sessions || ctx->auth) return;
     enum side_state old_state = ctx->state;
     pid_t old_pid = ctx->worker_pid;
-    int state_fd = open_side_state(ctx->id == SIDE_LEFT ? "left" : "right");
+    int state_fd = open_side_state(side_name(ctx->id));
     FILE *f = state_fd >= 0 ? fdopen(state_fd, "r") : NULL;
     if (!f && state_fd >= 0) {
         int saved = errno;
@@ -3425,7 +3654,7 @@ static void poll_side_state(struct compositor *comp, struct side_ctx *ctx) {
     fclose(f);
     struct session_snapshot snapshot;
     if (incomplete || !decode_session_state(buf, n,
-            ctx->id == SIDE_LEFT ? "left" : "right", &snapshot)) {
+            side_name(ctx->id), &snapshot)) {
         ctx->recovery_required = true;
         ctx->state = SIDE_CLAIMED;
         return;
@@ -3917,8 +4146,8 @@ static void side_queue_surface_feedback(struct wlr_surface *surface, int sx, int
 static void side_queue_toplevel_feedback(struct compositor *comp, struct wlr_scene_output *scene_output) {
     if (!comp->output || !comp->scene->presentation) return;
     if (!comp->output->needs_frame && !pixman_region32_not_empty(&scene_output->damage_ring.current)) return;
-    struct side_ctx *sides[] = {&comp->left, &comp->right};
-    for (size_t i = 0; i < 2; i++) {
+    struct side_ctx *sides[SIDE_COUNT_MAX]; size_t n_sides = compositor_active_sides(comp, sides);
+    for (size_t i = 0; i < n_sides; i++) {
         if (!sides[i]->xdg_windows_initialized) continue;
         struct side_xdg_window *window;
         wl_list_for_each(window, &sides[i]->xdg_windows, link) {
@@ -3941,8 +4170,8 @@ static void side_answer_surface(struct wlr_surface *surface, int sx, int sy, voi
  * (hidden, in standby) gets no answer. */
 static void side_answer_tree_callbacks(struct compositor *comp, const struct timespec *now) {
     if (!comp->output) return;
-    struct side_ctx *sides[] = {&comp->left, &comp->right};
-    for (size_t i = 0; i < 2; i++) {
+    struct side_ctx *sides[SIDE_COUNT_MAX]; size_t n_sides = compositor_active_sides(comp, sides);
+    for (size_t i = 0; i < n_sides; i++) {
         if (!sides[i]->xdg_windows_initialized) continue;
         struct side_xdg_window *window;
         wl_list_for_each(window, &sides[i]->xdg_windows, link) {
@@ -3968,8 +4197,8 @@ static void surface_frame_watch_commit(struct wl_listener *listener, void *data)
     struct compositor *comp = watch->comp;
     if (!comp->output || wl_list_empty(&watch->surface->current.frame_callback_list)) return;
     struct wlr_surface *root = wlr_surface_get_root_surface(watch->surface);
-    struct side_ctx *sides[] = {&comp->left, &comp->right};
-    for (size_t i = 0; i < 2; i++) {
+    struct side_ctx *sides[SIDE_COUNT_MAX]; size_t n_sides = compositor_active_sides(comp, sides);
+    for (size_t i = 0; i < n_sides; i++) {
         if (!sides[i]->xdg_windows_initialized) continue;
         struct side_xdg_window *window;
         wl_list_for_each(window, &sides[i]->xdg_windows, link) {
@@ -4217,7 +4446,8 @@ static void greeter_text_left(struct side_ctx *ctx, double scale, struct wlr_sce
 static const char *configured_steam_user(struct side_ctx *ctx) {
     const char *payload = getenv("DOSPLEX_SESSION_PAYLOAD");
     if (!payload || strcmp(payload, "steam") != 0) return NULL;
-    const char *user = getenv(ctx->id == SIDE_LEFT ? "DOSPLEX_LEFT_USER" : "DOSPLEX_RIGHT_USER");
+    const char *user = side_id_is_extra(ctx->id) ? side_account_name(ctx) :
+        getenv(ctx->id == SIDE_LEFT ? "DOSPLEX_LEFT_USER" : "DOSPLEX_RIGHT_USER");
     return user && user[0] ? user : NULL;
 }
 
@@ -4286,7 +4516,7 @@ static void render_side_greeter(struct compositor *comp,
         } else if (ctx->activity == 2 || ctx->activity == 1) {
             /* Never present a stopped or frozen session as "waiting": nothing will start it. */
             snprintf(welcome, sizeof(welcome), "%s session is %s",
-                ctx->role == SIDE_ROLE_PRIMARY ? "Main" : "Guest",
+                role_player_label(ctx->role),
                 ctx->activity == 2 ? "off" : "in standby");
         } else {
             snprintf(welcome, sizeof(welcome), "%s",
@@ -4470,6 +4700,33 @@ static void render_side_starting(struct compositor *comp, struct side_ctx *ctx, 
             "A first start takes a few minutes: Steam sets itself up.", 14.0, .8, .83, .9, 1.0, false);
     }
     if (elapsed < START_PROGRESS_MOVES_S) start_progress_arm(comp);
+}
+
+/* The control the D-pad or an arrow key moves the menu's focus to: the nearest one ahead whose span overlaps the
+ * focused control's span across the direction of the move, else the nearest one ahead at all. The overlap is taken
+ * between the two spans, not from the focused control's centre: from a full-width row the centre falls in the gap
+ * between two half-width buttons above it, and both were skipped (the Audio tab's "Use own output" and "Join shared
+ * speakers" could not be reached from the device list; Steam Deck, 2026-11-28). Among overlapping controls the one
+ * whose centre is nearest across the move wins a tie in distance ahead. */
+static int overlay_nav_pick(const struct modal_region *regions, int count, int focus, uint32_t keycode) {
+    const struct modal_region *from = &regions[focus];
+    int fx = from->x + from->w / 2, fy = from->y + from->h / 2;
+    bool horizontal = keycode == KEY_LEFT || keycode == KEY_RIGHT;
+    long best = 0x7fffffff;
+    int selected = focus;
+    for (int i = 0; i < count; i++) {
+        const struct modal_region *to = &regions[i];
+        int dx = to->x + to->w / 2 - fx, dy = to->y + to->h / 2 - fy;
+        int forward = keycode == KEY_LEFT ? -dx : keycode == KEY_RIGHT ? dx : keycode == KEY_UP ? -dy : dy;
+        if (forward <= 0) continue;
+        int cross = horizontal ?
+            (to->y > from->y + from->h ? to->y - from->y - from->h : from->y > to->y + to->h ? from->y - to->y - to->h : 0) :
+            (to->x > from->x + from->w ? to->x - from->x - from->w : from->x > to->x + to->w ? from->x - to->x - to->w : 0);
+        int lateral = horizontal ? (dy < 0 ? -dy : dy) : (dx < 0 ? -dx : dx);
+        long distance = (cross ? 100000L : 0) + 4L * forward + 4L * cross + lateral / 4;
+        if (distance < best) { best = distance; selected = i; }
+    }
+    return selected;
 }
 
 static void add_modal_region(struct compositor *comp, enum modal_action action,
@@ -4749,6 +5006,20 @@ static enum input_route_mode configured_route_mode_for_device(struct compositor 
 
 static enum input_route_mode current_route_mode_for_device(struct compositor *comp,
         struct input_device_ctx *input) {
+    /* QuadPlex (experimental): a keyboard or mouse follows the shared pointer, keys going to the quadrant the pointer
+     * is in (a keyboard kept for Main never reached the bottom quadrants' sign-in), until Main gives it to one player
+     * on the Devices tab: only such a choice, kept as a dynamic route, takes it away from the pointer. */
+    if (comp && comp->quadplex) {
+        struct dynamic_input_route *route = NULL;
+        if (input && input->device) {
+            wl_list_for_each(route, &comp->dynamic_input_routes, link) {
+                if (route->device == input->device && (route->mode == INPUT_ROUTE_LEFT ||
+                        route->mode == INPUT_ROUTE_RIGHT || route->mode == INPUT_ROUTE_SIDE3 ||
+                        route->mode == INPUT_ROUTE_SIDE4)) return route->mode;
+            }
+        }
+        return INPUT_ROUTE_FOLLOW;
+    }
     return comp->layout == LAYOUT_SINGLE ? main_input_route_mode(comp) :
         configured_route_mode_for_device(comp, input);
 }
@@ -4793,6 +5064,8 @@ static bool input_name_contains_ci(const char *name, const char *needle) {
 
 static enum input_route_mode input_route_mode_for_side(struct compositor *comp,
         enum side_id side) {
+    if (side == SIDE_SIDE3) return INPUT_ROUTE_SIDE3;
+    if (side == SIDE_SIDE4) return INPUT_ROUTE_SIDE4;
     if (!comp || comp->layout != LAYOUT_SPLIT_HORIZONTAL) {
         return side == SIDE_LEFT ? INPUT_ROUTE_LEFT : INPUT_ROUTE_RIGHT;
     }
@@ -4807,6 +5080,25 @@ static enum input_route_mode guest_input_route_mode(struct compositor *comp) {
     return input_route_mode_for_side(comp, comp ? comp->guest_side_id : SIDE_RIGHT);
 }
 
+/* The word a controller record and assignments.json use for a route: main, guest, player3, player4, and unassigned for
+ * anything that follows no player. The route is the one of a player's side (main_input_route_mode and the like). */
+static const char *controller_target_for_route(struct compositor *comp, enum input_route_mode mode) {
+    if (mode == main_input_route_mode(comp)) return "main";
+    if (mode == guest_input_route_mode(comp)) return "guest";
+    if (comp->quadplex && mode == INPUT_ROUTE_SIDE3) return "player3";
+    if (comp->quadplex && mode == INPUT_ROUTE_SIDE4) return "player4";
+    return "unassigned";
+}
+
+/* The other way: the route of the player a target word names; INPUT_ROUTE_FOLLOW for unassigned and the unknown. */
+static enum input_route_mode route_for_controller_target(struct compositor *comp, const char *target) {
+    if (!strcmp(target, "main")) return main_input_route_mode(comp);
+    if (!strcmp(target, "guest")) return guest_input_route_mode(comp);
+    if (comp->quadplex && !strcmp(target, "player3")) return INPUT_ROUTE_SIDE3;
+    if (comp->quadplex && !strcmp(target, "player4")) return INPUT_ROUTE_SIDE4;
+    return INPUT_ROUTE_FOLLOW;
+}
+
 static const char *input_route_mode_role_label(struct compositor *comp,
         enum input_route_mode mode) {
     if (mode == INPUT_ROUTE_FOLLOW) {
@@ -4819,7 +5111,7 @@ static const char *input_route_mode_role_label(struct compositor *comp,
     if (!side) {
         return input_route_mode_name(mode);
     }
-    return side->role == SIDE_ROLE_PRIMARY ? "main" : "guest";
+    return role_target_name(side->role);
 }
 
 static bool is_deck_onboard_input_name(const char *name) {
@@ -5003,7 +5295,7 @@ static void apply_external_gamepad_route(struct compositor *comp,
     } else {
         target = side_for_input_route(comp, mode);
     }
-    bool guest_owner = target && target->role == SIDE_ROLE_GUEST;
+    bool guest_owner = target && target->role != SIDE_ROLE_PRIMARY;
     write_gamepad_route_owner(device_name, guest_owner ? "guest" : "main");
     // The arbiter owns physical-device grabs, permissions and virtual clones.
     // A second model-name based chmod here could expose another controller or
@@ -5078,19 +5370,25 @@ static bool audio_decode(const char *hex, char *output, size_t capacity) {
     return true;
 }
 
+/* The router's snapshot. Version 3 is the two-player one. In QuadPlex the router prints DOSPLEX_AUDIO_4, which is
+ * version 3 with a members field of four characters (left, right, side3, side4) in the M line and S and D lines that
+ * may name side3 and side4. Both are read; the arrays are by side id, so a version 3 snapshot leaves side3 and
+ * side4 empty. */
 static bool audio_parse(struct compositor *comp) {
     char *body = comp->audio_response;
-    bool v3 = strncmp(body, "DOSPLEX_AUDIO_3\n", 15) == 0;
+    bool v4 = strncmp(body, "DOSPLEX_AUDIO_4\n", 15) == 0;
+    bool v3 = v4 || strncmp(body, "DOSPLEX_AUDIO_3\n", 15) == 0;
     bool v2 = v3 || strncmp(body, "DOSPLEX_AUDIO_2\n", 15) == 0;
+    size_t members = v4 ? SIDE_COUNT_MAX : 2;
     if ((!v2 && strncmp(body, "DOSPLEX_AUDIO_1\n", 15) != 0) || !strstr(body, "\nEND\n")) return false;
     char mix[16] = "off", effective[16] = "full";
     char separation[16] = "balanced";
-    bool joined[2] = {false}, mix_seen = false, separation_seen = false;
+    bool joined[SIDE_COUNT_MAX] = {false}, mix_seen = false, separation_seen = false;
     struct audio_device_choice devices[128];
     int count = 0;
-    char selected[2][2][256] = {{{0}}};
-    char states[2][2][24] = {{{0}}};
-    bool seen[2][2] = {{false}};
+    char selected[SIDE_COUNT_MAX][2][256] = {{{0}}};
+    char states[SIDE_COUNT_MAX][2][24] = {{{0}}};
+    bool seen[SIDE_COUNT_MAX][2] = {{false}};
     char *save = NULL;
     for (char *line = strtok_r(body + 15, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
         if (strcmp(line, "END") == 0) break;
@@ -5103,25 +5401,28 @@ static bool audio_parse(struct compositor *comp) {
         if (type == 'M') {
             char output[256];
             if (!v2 || mix_seen || (strcmp(first, "off") && strcmp(first, "full") && strcmp(first, "separated")) ||
-                    strlen(second) != 2 || strspn(second, "01") != 2 || !audio_decode(id, output, sizeof(output)) ||
+                    strlen(second) != members || strspn(second, "01") != members || !audio_decode(id, output, sizeof(output)) ||
                     (strcmp(label, "full") && strcmp(label, "separated"))) return false;
             snprintf(mix, sizeof(mix), "%s", first);
             snprintf(effective, sizeof(effective), "%.15s", label);
-            joined[0] = second[0] == '1'; joined[1] = second[1] == '1'; mix_seen = true;
+            for (size_t m = 0; m < members; m++) joined[m] = second[m] == '1';
+            mix_seen = true;
         } else if (type == 'P') {
             if (!v3 || separation_seen || (strcmp(first, "gentle") && strcmp(first, "balanced") && strcmp(first, "strong")) ||
                     strcmp(second, "-") || strcmp(id, "-") || strcmp(label, "-")) return false;
             snprintf(separation, sizeof(separation), "%s", first);
             separation_seen = true;
         } else if (type == 'S') {
-            int side = strcmp(first, "left") == 0 ? 0 : strcmp(first, "right") == 0 ? 1 : -1;
+            int side = strcmp(first, "left") == 0 ? 0 : strcmp(first, "right") == 0 ? 1 :
+                v4 && strcmp(first, "side3") == 0 ? 2 : v4 && strcmp(first, "side4") == 0 ? 3 : -1;
             int kind = strcmp(second, "output") == 0 ? 0 : strcmp(second, "input") == 0 ? 1 : -1;
             if (side < 0 || kind < 0 || (strcmp(id, "selected") && strcmp(id, "muted") && strcmp(id, "disconnected"))) return false;
             if (!audio_decode(label, selected[side][kind], 256)) return false;
             snprintf(states[side][kind], 24, "%s", id);
             seen[side][kind] = true;
         } else if (type == 'D') {
-            if (count >= 128 || (strcmp(second, "left") && strcmp(second, "right") && strcmp(second, "free") && strcmp(second, "shared"))) return false;
+            if (count >= 128 || (strcmp(second, "left") && strcmp(second, "right") && strcmp(second, "free") && strcmp(second, "shared") &&
+                    !(v4 && (!strcmp(second, "side3") || !strcmp(second, "side4"))))) return false;
             struct audio_device_choice *device = &devices[count++];
             device->kind = strcmp(first, "output") == 0 ? 0 : strcmp(first, "input") == 0 ? 1 : -1;
             if (device->kind < 0 || !audio_decode(id, device->id, 256) || !device->id[0] || !audio_decode(label, device->label, 256)) return false;
@@ -5129,6 +5430,7 @@ static bool audio_parse(struct compositor *comp) {
         } else return false;
     }
     if (!seen[0][0] || !seen[0][1] || !seen[1][0] || !seen[1][1]) return false;
+    if (v4 && (!seen[2][0] || !seen[2][1] || !seen[3][0] || !seen[3][1])) return false;
     if (v2 && !mix_seen) return false;
     if (v3 && !separation_seen) return false;
     snprintf(comp->audio_mix_mode, sizeof(comp->audio_mix_mode), "%s", mix);
@@ -5202,6 +5504,12 @@ static void audio_request(struct compositor *comp, const char *device, bool mix)
         setsid();
         dup2(pipefd[1], STDOUT_FILENO);
         close(pipefd[0]); close(pipefd[1]);
+        /* The router runs with the compositor's environment; in QuadPlex it also gets the accounts of side3 and side4
+         * (the defaults when the launcher named none), which is how it knows to print DOSPLEX_AUDIO_4. */
+        if (comp->quadplex) {
+            setenv("DOSPLEX_SIDE3_USER", side_account_name(&comp->side3), 1);
+            setenv("DOSPLEX_SIDE4_USER", side_account_name(&comp->side4), 1);
+        }
         if (device) execlp("python3", "python3", helper, "overlay", side_name(comp->management_overlay_owner),
             mix ? "mix" : comp->audio_kind == 0 ? "output" : "input", device, (char *)NULL);
         else execlp("python3", "python3", helper, "overlay", (char *)NULL);
@@ -5341,7 +5649,8 @@ static bool read_controller_requested_route(const char *key, char target[16]) {
     const char *value = record ? controller_text(record, "target") : "";
     if (batch && json_object_object_get_ex(batch, "assignments", &assignments) &&
             strlen(controller_text(assignments, key))) value = controller_text(assignments, key);
-    bool ok = record && batch && (!strcmp(value, "main") || !strcmp(value, "guest") || !strcmp(value, "unassigned"));
+    bool ok = record && batch && (!strcmp(value, "main") || !strcmp(value, "guest") || !strcmp(value, "player3") ||
+        !strcmp(value, "player4") || !strcmp(value, "unassigned"));
     if (ok) snprintf(target, 16, "%s", value);
     if (record) json_object_put(record);
     if (batch) json_object_put(batch);
@@ -5501,25 +5810,22 @@ static int menu_controls(struct compositor *comp, struct control_candidate out[6
         snprintf(out[count].key, 256, "controller:%s", key);
         controller_display_name(d, out[count].label, 128);
         out[count].last_active = activity_last(&comp->controller_activity, key);
-        out[count++].route = !strcmp(route, "main") ? main_input_route_mode(comp) :
-            !strcmp(route, "guest") ? guest_input_route_mode(comp) : INPUT_ROUTE_FOLLOW;
+        out[count++].route = route_for_controller_target(comp, route);
     }
     if (inventory) json_object_put(inventory);
     return count;
 }
 
-static bool main_control_remains(struct compositor *comp, const char *moving) {
+/* Whether the player with this route keeps a control that can open the menu when `moving` leaves. */
+static bool player_control_remains(struct compositor *comp, enum input_route_mode route, const char *moving) {
     struct control_candidate controls[64]; int count = menu_controls(comp, controls);
     for (int i = 0; i < count; i++)
-        if (strcmp(controls[i].key, moving) && controls[i].route == main_input_route_mode(comp)) return true;
+        if (strcmp(controls[i].key, moving) && controls[i].route == route) return true;
     return false;
 }
 
-static bool guest_control_remains(struct compositor *comp, const char *moving) {
-    struct control_candidate controls[64]; int count = menu_controls(comp, controls);
-    for (int i = 0; i < count; i++)
-        if (strcmp(controls[i].key, moving) && controls[i].route == guest_input_route_mode(comp)) return true;
-    return false;
+static bool main_control_remains(struct compositor *comp, const char *moving) {
+    return player_control_remains(comp, main_input_route_mode(comp), moving);
 }
 
 /* The two controls Swap exchanges: pair[0] is Main's, pair[1] is Guest's. With one eligible control on
@@ -5546,6 +5852,25 @@ static enum swap_choice control_swap_pair(struct compositor *comp, struct contro
 /* Who is in the shared mix, for the status line of the Audio tab. A player who is out either
  * has an output of their own or none. */
 static void audio_mix_members(const struct compositor *comp, char *out, size_t size) {
+    if (comp->quadplex) {
+        /* Four players: the members by name in the order of the screen's quadrants, then what the others do. */
+        const enum side_id order[SIDE_COUNT_MAX] = {comp->primary_side_id, comp->guest_side_id, SIDE_SIDE3, SIDE_SIDE4};
+        const char *names[SIDE_COUNT_MAX] = {"Main", "Guest", "Player 3", "Player 4"};
+        const char *in[SIDE_COUNT_MAX]; int joined = 0, left_out = 0;
+        for (int i = 0; i < SIDE_COUNT_MAX; i++) {
+            if (comp->audio_joined[order[i]]) in[joined++] = names[i]; else left_out++;
+        }
+        if (!joined) { snprintf(out, size, "nobody has joined"); return; }
+        char list[64] = "";
+        for (int i = 0; i < joined; i++) {
+            size_t used = strlen(list);
+            snprintf(list + used, sizeof(list) - used, "%s%s", i == 0 ? "" : i == joined - 1 ? " and " : ", ", in[i]);
+        }
+        if (left_out) snprintf(out, size, "%s · %s use%s their own output", list,
+            left_out == 1 ? "the other player" : "the others", left_out == 1 ? "s" : "");
+        else snprintf(out, size, "%s", list);
+        return;
+    }
     bool main_in = comp->audio_joined[comp->primary_side_id];
     bool guest_in = comp->audio_joined[comp->guest_side_id];
     if (main_in == guest_in) {
@@ -5561,7 +5886,7 @@ static void audio_mix_members(const struct compositor *comp, char *out, size_t s
  * host's mouse, keyboard and touchscreen, so Main's second page is not Guest's, and a page that both menus
  * shared left Guest on an empty one after Main had been to the second. */
 static int *owner_device_page(struct compositor *comp) {
-    return &comp->overlay_device_page[comp->management_overlay_owner == SIDE_RIGHT ? 1 : 0];
+    return &comp->overlay_device_page[(int)comp->management_overlay_owner < SIDE_COUNT_MAX ? (int)comp->management_overlay_owner : 0];
 }
 
 #define CLOSING_NOTICE_MS (6 * 60 * 1000)   /* longer than the stop's own wait for both sides' Steam (260 s) */
@@ -5589,6 +5914,32 @@ static bool side_input_held(struct compositor *comp, enum side_id id) {
     return shown && shown->id == id && comp->management_overlay_owner != id;
 }
 
+/* The words of the two-player texts, said for four in QuadPlex ("both sessions" is wrong for four). Outside QuadPlex the
+ * text comes back as it is. The result is in `buf` (or is `text` itself). */
+static const char *quad_text(const struct compositor *comp, const char *text, char *buf, size_t size) {
+    static const char *const words[][2] = {
+        {"both sessions", "all four sessions"}, {"Both sessions", "All four sessions"},
+        {"both sides", "all four sides"}, {"both players", "all four players"},
+        {"Both players", "All four players"}, {"both activities", "all four activities"},
+    };
+    if (!comp->quadplex) return text;
+    size_t used = 0;
+    buf[0] = 0;
+    while (*text && used + 1 < size) {
+        bool replaced = false;
+        for (size_t i = 0; i < sizeof(words) / sizeof(words[0]) && !replaced; i++) {
+            size_t n = strlen(words[i][0]);
+            if (strncmp(text, words[i][0], n)) continue;
+            used += (size_t)snprintf(buf + used, size - used, "%s", words[i][1]);
+            if (used >= size) used = size - 1;
+            text += n;
+            replaced = true;
+        }
+        if (!replaced) { buf[used++] = *text++; buf[used] = 0; }
+    }
+    return buf;
+}
+
 /* The whole output, above both sides: Steam closes on both sides, then DosPlex stops and the
  * machine restarts or turns off. Nothing on it can be pressed, and side_input_held() keeps the
  * pointer, keyboards and touch away from the applications under it. */
@@ -5604,6 +5955,8 @@ static void render_power_progress(struct compositor *comp, struct wlr_scene_tree
         strcmp(action, "down") == 0 ?
         "Closing Steam on both sides. The machine is going down…" :
         "Closing Steam on both sides, then restarting…";
+    char quad_buffer[160];
+    text = quad_text(comp, text, quad_buffer, sizeof(quad_buffer));
     make_text_node(parent, 0, h / 2 - (int)(40 * scale), w, (int)(48 * scale), text, 26.0 * scale,
         0.96, 0.97, 1.0, 1.0, true);
     make_text_node(parent, 0, h / 2 + (int)(12 * scale), w, (int)(32 * scale),
@@ -5696,7 +6049,7 @@ static void perf_compute(const struct side_perf *perf, uint64_t now, uint64_t wi
 }
 
 static const char *perf_role_label(const struct side_ctx *side) {
-    return side->role == SIDE_ROLE_PRIMARY ? "main" : "guest";
+    return role_target_name(side->role);
 }
 
 static const char *fps_mode_name(enum fps_mode mode) {
@@ -6388,6 +6741,9 @@ static void perf_init(struct compositor *comp) {
         wlr_log(WLR_ERROR, "Ignoring DOSPLEX_PERF_ROOT and DOSPLEX_PERF_SYSFS_ROOT: the compositor was not started with --test-hooks");
     }
     perf_settings_load(comp);
+    /* A mode saved as on has to be drawn without a button press. The display exists here; the scene trees do not
+     * yet, so the first tick (a second on) finds perf_tree and draws. perf_redraw waits for a side's surface. */
+    perf_update_timer(comp);
 }
 
 static void render_management_overlay(struct compositor *comp,
@@ -6423,13 +6779,16 @@ static void render_management_overlay(struct compositor *comp,
     make_rect(parent, owner->x, owner->y, owner->width, owner->height, MODAL_SCRIM_COLOR);
     modal_rect(comp, parent, px, py, pw, ph, MODAL_PANEL_COLOR);
     modal_text(comp, parent, x, py + 12, width - 42 - 150, 28,
-        owner->role == SIDE_ROLE_PRIMARY ? "DosPlex · Main" : "DosPlex · Guest",
+        owner->role == SIDE_ROLE_PRIMARY ? "DosPlex · Main" : owner->role == SIDE_ROLE_PLAYER3 ? "DosPlex · Player 3" :
+        owner->role == SIDE_ROLE_PLAYER4 ? "DosPlex · Player 4" : "DosPlex · Guest",
         21, .96, .97, 1, 1, true);
     render_modal_button(comp, parent, MODAL_ACTION_CLOSE, px + pw - 44, py + 12, 28, 28, "X", false);
     char status[128];
     /* The shown side of a single layout calls it Full screen; Main, hidden by Guest full screen, names the layout. */
     side_region_line(owner, shown_side(comp) == owner ? "Full screen" :
         comp->layout == LAYOUT_SINGLE_GUEST ? "Guest full screen" :
+        comp->layout == LAYOUT_SINGLE_PLAYER3 ? "Player 3 full screen" :
+        comp->layout == LAYOUT_SINGLE_PLAYER4 ? "Player 4 full screen" :
         comp->layout == LAYOUT_SINGLE ? "Full screen" : layout_mode_name(comp->layout),
         status, sizeof(status));
     bool show_wine_notice = false;
@@ -6479,23 +6838,38 @@ static void render_management_overlay(struct compositor *comp,
     } else if (comp->pending_shared_action != MODAL_ACTION_NONE) {
         modal_text(comp, parent, x, y, width, 24,
             comp->pending_shared_action == MODAL_ACTION_RESET_SIDE ?
-                (comp->layout == LAYOUT_SINGLE ? "Reset Steam" : "Reset your session") : "This affects both players", 17, 1, .8, .4, 1, true);
+                (comp->layout == LAYOUT_SINGLE ? "Reset Steam" : "Reset your session") :
+                comp->quadplex ? "This affects all players" : "This affects both players", 17, 1, .8, .4, 1, true);
         /* A layout or placement change restarts no side, so only the heading is shown. */
         const char *message = "";
         if (comp->pending_shared_action == MODAL_ACTION_AUDIO_MIX_OFF)
-            message = "Stop shared speakers? Both players return to their own claimed outputs.";
+            message = comp->quadplex ? "Stop shared speakers? All players return to their own claimed outputs." :
+                "Stop shared speakers? Both players return to their own claimed outputs.";
         if (comp->pending_shared_action == MODAL_ACTION_AUDIO_MIX_FULL || comp->pending_shared_action == MODAL_ACTION_AUDIO_MIX_SEPARATED)
-            message = "Share your claimed output? Guest can join from Audio. Changing the mix affects everyone who joined.";
+            message = comp->quadplex ?
+                "Share your claimed output? The other players can join from Audio. Changing the mix affects everyone who joined." :
+                "Share your claimed output? Guest can join from Audio. Changing the mix affects everyone who joined.";
         if (comp->pending_shared_action == MODAL_ACTION_AUDIO_MIX_SEPARATED)
             message = "Choose separation for shared speakers. Stronger favours each player's screen side. This affects everyone who joined.";
-        if (comp->pending_shared_action == MODAL_ACTION_SINGLE) message = "What should happen to Guest? Standby keeps it in memory. Off closes it and loses unsaved progress.";
+        if (comp->pending_shared_action == MODAL_ACTION_SINGLE) message = comp->quadplex ?
+            "What should happen to the other players? Standby keeps them in memory. Off closes them and loses unsaved progress." :
+            "What should happen to Guest? Standby keeps it in memory. Off closes it and loses unsaved progress.";
         if (comp->pending_shared_action == MODAL_ACTION_SINGLE_GUEST)
-            message = "Give Guest the whole screen? Your session goes to standby; open your overlay any time to come back.";
-        if (comp->pending_shared_action == MODAL_ACTION_SINGLE_OFF) message = "Close Guest and use the full screen? Guest unsaved progress will be lost. Devices stay claimed.";
+            message = comp->quadplex ?
+                "Give Guest the whole screen? Every other session goes to standby; open your overlay any time to come back." :
+                "Give Guest the whole screen? Your session goes to standby; open your overlay any time to come back.";
+        if (comp->pending_shared_action == MODAL_ACTION_SINGLE_PLAYER3 || comp->pending_shared_action == MODAL_ACTION_SINGLE_PLAYER4)
+            message = comp->pending_shared_action == MODAL_ACTION_SINGLE_PLAYER3 ?
+                "Give Player 3 the whole screen? Every other session goes to standby; open your overlay any time to come back." :
+                "Give Player 4 the whole screen? Every other session goes to standby; open your overlay any time to come back.";
+        if (comp->pending_shared_action == MODAL_ACTION_SINGLE_OFF) message = comp->quadplex ?
+            "Close the other players' sessions and use the full screen? Their unsaved progress will be lost. Devices stay claimed." :
+            "Close Guest and use the full screen? Guest unsaved progress will be lost. Devices stay claimed.";
         if (comp->pending_shared_action == MODAL_ACTION_RESET_SIDE) message = comp->layout == LAYOUT_SINGLE ?
             "Close your activity and restart Steam? Save first." : "Close your activity and restart your side? Save first.";
-        if (comp->pending_shared_action == MODAL_ACTION_RESET_ALL) message = "Close both activities and reset both sides? Save first.";
-        char forget_text[200];
+        if (comp->pending_shared_action == MODAL_ACTION_RESET_ALL) message = comp->quadplex ?
+            "Close all four activities and reset all sides? Save first." : "Close both activities and reset both sides? Save first.";
+        char forget_text[200], quad_message[400];
         if (comp->pending_shared_action == MODAL_ACTION_FORGET_DEVICE) {
             snprintf(forget_text, sizeof(forget_text), "Forget %s? Its number is free for the next new controller. It comes back as a new one if you turn it on.",
                 comp->pending_forget_label);
@@ -6514,6 +6888,8 @@ static void render_management_overlay(struct compositor *comp,
              comp->pending_shared_action == MODAL_ACTION_POWER_SHUTDOWN ||
              comp->pending_shared_action == MODAL_ACTION_POWER_EXIT);
         if (unavailable_power) message = "Machine power is not available here.";
+        /* The two-player words ("both sessions") are said for four in QuadPlex. */
+        message = quad_text(comp, message, quad_message, sizeof(quad_message));
         modal_text(comp, parent, x, y + 34, width, 52, message, 12, .85, .87, .92, 1, false);
         render_modal_button(comp, parent, MODAL_ACTION_CANCEL_ACTION, x, y + 88, half, 34, "Cancel", true);
         if (comp->pending_shared_action == MODAL_ACTION_AUDIO_MIX_SEPARATED) {
@@ -6595,7 +6971,8 @@ static void render_management_overlay(struct compositor *comp,
         render_modal_button(comp, parent, MODAL_ACTION_AUDIO_MUTE, x + 2 * (third + 8), y, third, 30, "Release", false);
         const char *route_state = comp->audio_state[owner->id][comp->audio_kind];
         const char *message = comp->audio_pid > 0 ? "Updating audio…" : strcmp(route_state, "disconnected") == 0 ?
-            "Claimed device disconnected — waiting for reconnection" : strcmp(route_state, "muted") == 0 ? "No device claimed — choose an available device" : "Release your device to let the other player claim it";
+            "Claimed device disconnected — waiting for reconnection" : strcmp(route_state, "muted") == 0 ? "No device claimed — choose an available device" :
+            comp->quadplex ? "Release your device to let another player claim it" : "Release your device to let the other player claim it";
         int offset = 0;
         bool mix_enabled = comp->audio_mix_mode[0] && strcmp(comp->audio_mix_mode, "off") != 0;
         if (comp->audio_kind == 0) {
@@ -6611,7 +6988,7 @@ static void render_management_overlay(struct compositor *comp,
                     x + half + 8, y + 56, half, 30, "Join shared speakers", comp->audio_joined[owner->id]);
             }
             if (mix_enabled) {
-                char members[64];
+                char members[96];
                 audio_mix_members(comp, members, sizeof(members));
                 if (strcmp(comp->audio_mix_effective, "separated") == 0) {
                     const char *strength = !strcmp(comp->audio_separation, "gentle") ? "Gentle" : !strcmp(comp->audio_separation, "strong") ? "Strong" : "Balanced";
@@ -6672,14 +7049,20 @@ static void render_management_overlay(struct compositor *comp,
             const char *key = controller_text(d, "id"), *target = controller_text(d, "target");
             const char *requested = controller_text(d, "requested");
             if (!controller_key_valid(key)) continue;
+            /* A controller saved for Player 3 or Player 4 is free while two play (the routing leaves it unassigned and
+             * keeps its player for the next QuadPlex): its row shows Unassigned and Guest may claim it. */
+            if (!comp->quadplex) {
+                if (!strcmp(target, "player3") || !strcmp(target, "player4")) target = "unassigned";
+                if (!strcmp(requested, "player3") || !strcmp(requested, "player4")) requested = "unassigned";
+            }
             bool online = json_object_object_get_ex(d, "connected", &connected) && json_object_get_boolean(connected);
             /* A slot of a Steam Controller receiver that no controller has woken on yet is nobody's controller and is
              * not listed: nothing can be done with it, and seven such rows once kept a gamepad that had just been
              * plugged in off the first page. It gets a row, and an owner, the moment a controller wakes on it. */
             struct json_object *waiting = NULL;
             if (!online && json_object_object_get_ex(d, "waiting", &waiting) && json_object_get_boolean(waiting)) continue;
-            bool mine = !strcmp(requested, "guest");
-            /* Guest lists its own controllers, to release them, and the free ones that are awake, to claim
+            bool mine = !strcmp(requested, role_target_name(owner->role));
+            /* Guest (and Player 3 and Player 4 in QuadPlex) lists its own controllers, to release them, and the free ones that are awake, to claim
              * them. Main's controllers and sleeping free ones are not Guest's to touch. */
             if (owner->role != SIDE_ROLE_PRIMARY && !mine && !(online && !strcmp(requested, "unassigned"))) continue;
             if (index++ < skip || shown >= rows) continue;
@@ -6689,7 +7072,9 @@ static void render_management_overlay(struct compositor *comp,
             const char *status =
                 !can_move_controllers ? "Routing service needs update" :
                 !online ? "Disconnected" : controller_text(d, "routing_error")[0] ? "Transfer failed; controls returned" : strcmp(target, requested) ? "Assigning…" : pressed ? "Pressed" : "Connected";
-            const char *suffix = owner->role == SIDE_ROLE_PRIMARY ? "" : mine ? " · Guest" : " · Unassigned";
+            char suffix_text[24];
+            snprintf(suffix_text, sizeof(suffix_text), " · %s", role_player_label(owner->role));
+            const char *suffix = owner->role == SIDE_ROLE_PRIMARY ? "" : mine ? suffix_text : " · Unassigned";
             /* A numbered row shows the number in a column of its own, so that the names start at the same
              * place for one and two digits whatever the font's widths. A row without a number (an older
              * routing service) reads as it always did: the name, then the first characters of its id. */
@@ -6713,7 +7098,19 @@ static void render_management_overlay(struct compositor *comp,
                 render_modal_button(comp, parent, MODAL_ACTION_FORGET_DEVICE, x + width - 80, row_y - 2, 80, 22, "Forget", false);
                 snprintf(comp->modal_regions[comp->modal_region_count-1].device_name, 256, "controller:%s", key);
             }
-            if (owner->role == SIDE_ROLE_PRIMARY) {
+            if (owner->role == SIDE_ROLE_PRIMARY && comp->quadplex) {
+                /* Five places in the one row: the panel is 744 wide at most and 640 on the Deck's own screen. */
+                const char *labels[] = {"Main", "Guest", "Player 3", "Player 4", "Unassigned"};
+                const char *targets[] = {"main", "guest", "player3", "player4", "unassigned"};
+                enum modal_action actions[] = {MODAL_ACTION_DEVICE_LEFT, MODAL_ACTION_DEVICE_RIGHT, MODAL_ACTION_DEVICE_SIDE3,
+                    MODAL_ACTION_DEVICE_SIDE4, MODAL_ACTION_DEVICE_FOLLOW};
+                int fifth = (width - 32) / 5;
+                for (int j = 0; j < 5; j++) {
+                    render_modal_button(comp, parent, can_move_controllers ? actions[j] : MODAL_ACTION_NONE, x + j * (fifth + 8), row_y + 20, fifth, 26,
+                        labels[j], strcmp(target, targets[j]) == 0 && online);
+                    snprintf(comp->modal_regions[comp->modal_region_count-1].device_name, 256, "controller:%s", key);
+                }
+            } else if (owner->role == SIDE_ROLE_PRIMARY) {
                 const char *labels[] = {"Main", "Guest", "Unassigned"};
                 const char *targets[] = {"main", "guest", "unassigned"};
                 enum modal_action actions[] = {MODAL_ACTION_DEVICE_LEFT, MODAL_ACTION_DEVICE_RIGHT, MODAL_ACTION_DEVICE_FOLLOW};
@@ -6744,6 +7141,28 @@ static void render_management_overlay(struct compositor *comp,
              * types in the side where the cursor is. A touchscreen belongs to one side and has no such choice. */
             bool can_share = input->device->type == WLR_INPUT_DEVICE_POINTER ||
                 input->device->type == WLR_INPUT_DEVICE_KEYBOARD;
+            if (comp->quadplex && !can_share) {
+                modal_text(comp, parent, x, row_y + 22, width, 20, "Follows the quadrant you touch", 12, .8, .83, .9, 1, false);
+                shown++;
+                continue;
+            }
+            if (comp->quadplex) {
+                /* Main, Guest, Player 3, Player 4 or Shared (the quadrant under the pointer). */
+                const char *qlabels[] = {"Main", "Guest", "Player 3", "Player 4", "Shared"};
+                enum modal_action qactions[] = {MODAL_ACTION_DEVICE_LEFT, MODAL_ACTION_DEVICE_RIGHT, MODAL_ACTION_DEVICE_SIDE3,
+                    MODAL_ACTION_DEVICE_SIDE4, MODAL_ACTION_DEVICE_FOLLOW};
+                bool qchosen[] = {route == INPUT_ROUTE_LEFT, route == INPUT_ROUTE_RIGHT, route == INPUT_ROUTE_SIDE3,
+                    route == INPUT_ROUTE_SIDE4, route == INPUT_ROUTE_FOLLOW || route == INPUT_ROUTE_BOTH};
+                int fifth = (width - 32) / 5;
+                for (int j = 0; j < 5; j++) {
+                    render_modal_button(comp, parent, qactions[j], x + j * (fifth + 8), row_y + 20, fifth, 26,
+                        qlabels[j], qchosen[j]);
+                    struct modal_region *region = &comp->modal_regions[comp->modal_region_count - 1];
+                    snprintf(region->device_name, sizeof(region->device_name), "input:%u", input->route_id);
+                }
+                shown++;
+                continue;
+            }
             const char *labels[] = {"Main", "Guest", "Shared"};
             enum modal_action actions[] = {MODAL_ACTION_DEVICE_LEFT, MODAL_ACTION_DEVICE_RIGHT, MODAL_ACTION_DEVICE_FOLLOW};
             bool chosen[] = {route == main_input_route_mode(comp), route == guest_input_route_mode(comp),
@@ -6759,7 +7178,7 @@ static void render_management_overlay(struct compositor *comp,
         }
         if (!shown) modal_text(comp, parent, x, y, width, 28, "No devices on this page", 14, .8, .83, .9, 1, false);
         struct control_candidate pair[2];
-        if (owner->role == SIDE_ROLE_PRIMARY && control_swap_pair(comp, pair) != SWAP_UNAVAILABLE)
+        if (owner->role == SIDE_ROLE_PRIMARY && !comp->quadplex && control_swap_pair(comp, pair) != SWAP_UNAVAILABLE)
             render_modal_button(comp, parent, MODAL_ACTION_SWAP_DEVICE, x, py + ph - 104, width, 28, "Swap controls", false);
         render_modal_button(comp, parent, MODAL_ACTION_DEVICE_PREV, x, py + ph - 68, half, 28, "Previous", false);
         render_modal_button(comp, parent, MODAL_ACTION_DEVICE_NEXT, x + half + 8, py + ph - 68, half, 28, "Next", false);
@@ -6767,11 +7186,27 @@ static void render_management_overlay(struct compositor *comp,
         if (owner->role == SIDE_ROLE_PRIMARY) {
         modal_text(comp, parent, x, y, width, 18, "Shared display layout", 13, .9, .92, .96, 1, true);
         int layout_quarter = (width - 24) / 4;
+        if (comp->quadplex) {
+            /* The layout row as in DosPlex with Quad beside the two splits (which show Main and Guest; Player 3 and 4
+             * wait in Standby), and the other players' full screens in the place of the placement row, so that
+             * everything below keeps its place. No placement and no swap here. */
+            int layout_third = (width - 16) / 3;
+            render_modal_button(comp, parent, MODAL_ACTION_SINGLE, x, y + 22, layout_quarter, 32, "Full screen", comp->layout == LAYOUT_SINGLE);
+            render_modal_button(comp, parent, MODAL_ACTION_SPLIT_VERTICAL, x + layout_quarter + 8, y + 22, layout_quarter, 32, "Side by side", comp->layout == LAYOUT_SPLIT_VERTICAL);
+            render_modal_button(comp, parent, MODAL_ACTION_SPLIT_HORIZONTAL, x + 2 * (layout_quarter + 8), y + 22, layout_quarter, 32, "Top / bottom", comp->layout == LAYOUT_SPLIT_HORIZONTAL);
+            render_modal_button(comp, parent, MODAL_ACTION_QUAD, x + 3 * (layout_quarter + 8), y + 22, layout_quarter, 32, "Quad", comp->layout == LAYOUT_QUAD);
+            render_modal_button(comp, parent, MODAL_ACTION_SINGLE_GUEST, x, y + 66, layout_third, 32, "Guest full screen", comp->layout == LAYOUT_SINGLE_GUEST);
+            render_modal_button(comp, parent, MODAL_ACTION_SINGLE_PLAYER3, x + layout_third + 8, y + 66, layout_third, 32, "Player 3 full screen", comp->layout == LAYOUT_SINGLE_PLAYER3);
+            render_modal_button(comp, parent, MODAL_ACTION_SINGLE_PLAYER4, x + 2 * (layout_third + 8), y + 66, layout_third, 32, "Player 4 full screen", comp->layout == LAYOUT_SINGLE_PLAYER4);
+        } else {
         render_modal_button(comp, parent, MODAL_ACTION_SINGLE, x, y + 22, layout_quarter, 32, "Full screen", comp->layout == LAYOUT_SINGLE);
         render_modal_button(comp, parent, MODAL_ACTION_SPLIT_VERTICAL, x + layout_quarter + 8, y + 22, layout_quarter, 32, "Side by side", comp->layout == LAYOUT_SPLIT_VERTICAL);
         render_modal_button(comp, parent, MODAL_ACTION_SPLIT_HORIZONTAL, x + 2 * (layout_quarter + 8), y + 22, layout_quarter, 32, "Top / bottom", comp->layout == LAYOUT_SPLIT_HORIZONTAL);
         render_modal_button(comp, parent, MODAL_ACTION_SINGLE_GUEST, x + 3 * (layout_quarter + 8), y + 22, layout_quarter, 32, "Guest full screen", comp->layout == LAYOUT_SINGLE_GUEST);
-        if (owner->role == SIDE_ROLE_PRIMARY) {
+        }
+        if (comp->quadplex) {
+            /* the second row is the full screens above */
+        } else if (owner->role == SIDE_ROLE_PRIMARY) {
             render_modal_button(comp, parent, MODAL_ACTION_GUEST_RIGHT, x, y + 66, half, 32,
                 comp->layout == LAYOUT_SPLIT_HORIZONTAL ? "Main top" : "Main left", comp->guest_physical_side == SIDE_RIGHT);
             render_modal_button(comp, parent, MODAL_ACTION_GUEST_LEFT, x + half + 8, y + 66, half, 32,
@@ -6791,11 +7226,12 @@ static void render_management_overlay(struct compositor *comp,
         render_modal_button(comp, parent, MODAL_ACTION_POWER_SLEEP, x, y + 136, third, 32, "Sleep", false);
         render_modal_button(comp, parent, MODAL_ACTION_POWER_RESTART, x + third + 8, y + 136, third, 32, "Restart", false);
         render_modal_button(comp, parent, MODAL_ACTION_POWER_SHUTDOWN, x + 2 * (third + 8), y + 136, third, 32, "Shut down", false);
-        if (comp->layout == LAYOUT_SINGLE) {
+        if (comp->layout == LAYOUT_SINGLE && !comp->quadplex) {
             render_modal_button(comp, parent, MODAL_ACTION_RESET_SIDE, x, y + 174, width, 28, "Reset Steam", false);
         } else {
             render_modal_button(comp, parent, MODAL_ACTION_RESET_SIDE, x, y + 174, half, 28, "Reset my side", false);
-            render_modal_button(comp, parent, MODAL_ACTION_RESET_ALL, x + half + 8, y + 174, half, 28, "Reset both sides", false);
+            render_modal_button(comp, parent, MODAL_ACTION_RESET_ALL, x + half + 8, y + 174, half, 28,
+                comp->quadplex ? "Reset all sides" : "Reset both sides", false);
         }
         /* A row of its own below the others, so that the rows above keep their places: both sessions close and
          * stock Steam comes back, without a restart of the machine. */
@@ -6843,8 +7279,12 @@ enum { MENU_HINT_NONE = 0, MENU_HINT_WAIT, MENU_HINT_SHOW, MENU_HINT_DONE };
 #define MENU_HINT_FILE "menu-hint"
 #define MENU_HINT_DELAY_MS 10000
 #define MENU_HINT_SHOW_MS 12000
+#define MENU_BUSY_SHOW_MS 3000
 
-static int menu_hint_role(const struct side_ctx *ctx) { return ctx->role == SIDE_ROLE_PRIMARY ? 0 : 1; }
+/* The slot of a player in the learned file and the array: Main 0, Guest 1, Player 3 2, Player 4 3. */
+static int menu_hint_role(const struct side_ctx *ctx) {
+    return ctx->role == SIDE_ROLE_PRIMARY ? 0 : ctx->role == SIDE_ROLE_PLAYER3 ? 2 : ctx->role == SIDE_ROLE_PLAYER4 ? 3 : 1;
+}
 
 static int menu_hint_env_ms(const char *name, int fallback) {
     const char *text = getenv(name);
@@ -6858,7 +7298,9 @@ static void menu_hint_load(struct compositor *comp) {
     if (force && (!strcmp(force, "0") || !strcmp(force, "1"))) comp->menu_hint_on = force[0] == '1';
     comp->menu_hint_delay_ms = MENU_HINT_DELAY_MS;
     comp->menu_hint_show_ms = MENU_HINT_SHOW_MS;
+    comp->menu_busy_show_ms = MENU_BUSY_SHOW_MS;
     if (comp->config.test_hooks) {
+        comp->menu_busy_show_ms = menu_hint_env_ms("DOSPLEX_MENU_BUSY_SHOW_MS", MENU_BUSY_SHOW_MS);
         comp->menu_hint_delay_ms = menu_hint_env_ms("DOSPLEX_MENU_HINT_DELAY_MS", MENU_HINT_DELAY_MS);
         comp->menu_hint_show_ms = menu_hint_env_ms("DOSPLEX_MENU_HINT_SHOW_MS", MENU_HINT_SHOW_MS);
     }
@@ -6875,6 +7317,8 @@ static void menu_hint_load(struct compositor *comp) {
     data[n] = 0;
     comp->menu_hint_learned[0] = strstr(data, "main") != NULL;
     comp->menu_hint_learned[1] = strstr(data, "guest") != NULL;
+    comp->menu_hint_learned[2] = strstr(data, "player3") != NULL;
+    comp->menu_hint_learned[3] = strstr(data, "player4") != NULL;
 }
 
 static void menu_hint_save(struct compositor *comp) {
@@ -6882,9 +7326,10 @@ static void menu_hint_save(struct compositor *comp) {
     if (dir < 0) return;
     int fd = openat(dir, MENU_HINT_FILE ".new", O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd >= 0) {
-        char data[32];
-        int n = snprintf(data, sizeof(data), "%s%s", comp->menu_hint_learned[0] ? "main\n" : "",
-            comp->menu_hint_learned[1] ? "guest\n" : "");
+        char data[48];
+        int n = snprintf(data, sizeof(data), "%s%s%s%s", comp->menu_hint_learned[0] ? "main\n" : "",
+            comp->menu_hint_learned[1] ? "guest\n" : "", comp->menu_hint_learned[2] ? "player3\n" : "",
+            comp->menu_hint_learned[3] ? "player4\n" : "");
         bool ok = write(fd, data, (size_t)n) == n;
         close(fd);
         if (!ok || renameat(dir, MENU_HINT_FILE ".new", dir, MENU_HINT_FILE) != 0)
@@ -6901,7 +7346,7 @@ static void menu_hint_learn(struct compositor *comp, struct side_ctx *ctx) {
     comp->menu_hint_learned[role] = true;
     menu_hint_save(comp);
     wlr_log(WLR_INFO, "Menu hint: %s opened the menu with the chord; the hint is not shown to them again",
-        role == 0 ? "Main" : "Guest");
+        role_player_label(ctx->role));
 }
 
 static double menu_hint_elapsed_ms(const struct timespec *since) {
@@ -6926,9 +7371,10 @@ static bool menu_hint_covered(struct compositor *comp, const struct side_ctx *ct
 /* Called from the half-second poll: moves each side from waiting to showing to done. */
 static void menu_hint_tick(struct compositor *comp) {
     if (!comp->menu_hint_on) return;
-    struct side_ctx *sides[] = {&comp->left, &comp->right};
+    struct side_ctx *sides[SIDE_COUNT_MAX];
+    size_t n_sides = compositor_active_sides(comp, sides);
     bool changed = false;
-    for (int i = 0; i < 2; i++) {
+    for (size_t i = 0; i < n_sides; i++) {
         struct side_ctx *ctx = sides[i];
         if (ctx->hint_phase == MENU_HINT_DONE) continue;
         bool covered = menu_hint_covered(comp, ctx);
@@ -6955,6 +7401,58 @@ static void menu_hint_tick(struct compositor *comp) {
     }
     if (changed) request_redraw(comp);
 }
+
+/* The note a player gets when they ask for their menu while another player's is open ("Main's menu is open").
+ * It is not the chord hint: it teaches nothing, is not remembered, and is drawn for MENU_BUSY_SHOW_MS (a second
+ * refusal while it shows starts the time again). It ends at once when this player's own menu opens, when the
+ * open menu closes, or when the side is not on the screen. Under --test-hooks DOSPLEX_MENU_BUSY_SHOW_MS shortens it. */
+static bool menu_busy_showing(struct compositor *comp, const struct side_ctx *ctx) {
+    if (!ctx->busy_active || !side_is_shown(comp, ctx)) return false;
+    if (!comp->management_overlay_visible || comp->management_overlay_owner == ctx->id) return false;
+    return menu_hint_elapsed_ms(&ctx->busy_since) < comp->menu_busy_show_ms;
+}
+
+/* The text drawn for this side, or "" when no note shows. */
+static const char *menu_busy_text(struct compositor *comp, const struct side_ctx *ctx, char *buf, size_t size) {
+    if (!menu_busy_showing(comp, ctx)) return "";
+    snprintf(buf, size, "%s's menu is open", role_player_label(ctx->busy_owner_role));
+    return buf;
+}
+
+/* Timer: takes a note down when its time is over, and looks again if a later refusal is still showing. */
+static int menu_busy_tick(void *data) {
+    struct compositor *comp = data;
+    struct side_ctx *sides[SIDE_COUNT_MAX];
+    size_t n_sides = compositor_active_sides(comp, sides);
+    bool changed = false, waiting = false;
+    for (size_t i = 0; i < n_sides; i++) {
+        struct side_ctx *ctx = sides[i];
+        if (!ctx->busy_active) continue;
+        if (menu_busy_showing(comp, ctx)) {
+            waiting = true;
+            continue;
+        }
+        ctx->busy_active = false;
+        changed = true;
+    }
+    if (changed) {
+        write_runtime_state(comp);
+        request_redraw(comp);
+    }
+    if (waiting && comp->menu_busy_timer) wl_event_source_timer_update(comp->menu_busy_timer, 100);
+    return 0;
+}
+
+static void menu_busy_note(struct compositor *comp, struct side_ctx *ctx, const struct side_ctx *owner) {
+    if (clock_gettime(CLOCK_MONOTONIC, &ctx->busy_since) != 0) return;
+    ctx->busy_active = true;
+    ctx->busy_owner_role = owner->role;
+    /* One timer for all sides; it looks every 100 ms while a note shows and stops when none does. A repeated refusal
+     * only moves busy_since, so the note restarts and is never drawn twice. */
+    if (comp->menu_busy_timer) wl_event_source_timer_update(comp->menu_busy_timer, 100);
+    request_redraw(comp);
+}
+
 
 static void hint_rounded_rect(cairo_t *cr, double x, double y, double w, double h, double r) {
     cairo_new_sub_path(cr);
@@ -7081,8 +7579,9 @@ static void make_menu_hint_node(struct wlr_scene_tree *parent, int x, int y, int
 }
 
 static void render_menu_hints(struct compositor *comp, struct wlr_scene_tree *parent) {
-    struct side_ctx *sides[] = {&comp->left, &comp->right};
-    for (int i = 0; i < 2; i++) {
+    struct side_ctx *sides[SIDE_COUNT_MAX];
+    size_t n_sides = compositor_active_sides(comp, sides);
+    for (size_t i = 0; i < n_sides; i++) {
         struct side_ctx *ctx = sides[i];
         if (ctx->hint_phase != MENU_HINT_SHOW || !side_is_shown(comp, ctx) || menu_hint_covered(comp, ctx)) continue;
         double scale = fmax(1.0, fmin(comp->output_height / 1080.0, ctx->width / 640.0));
@@ -7091,6 +7590,68 @@ static void render_menu_hints(struct compositor *comp, struct wlr_scene_tree *pa
         if (w < 200 || h > ctx->height / 2) continue;
         make_menu_hint_node(parent, ctx->x + (ctx->width - w) / 2, ctx->y + ctx->height - h - (int)(88 * scale),
             w, h, scale);
+    }
+}
+
+/* A one-line card in the chord hint's style, low in the asking player's part of the screen, under the open menu's
+ * panel and above everything (the modal tree is raised to the top after the hints are added). */
+static void make_menu_busy_node(struct wlr_scene_tree *parent, int x, int y, int w, int h, double scale,
+        const char *text) {
+    struct cairo_pixel_buf *cb = calloc(1, sizeof(*cb));
+    if (!cb) return;
+    cb->width = w;
+    cb->height = h;
+    cb->data = calloc(1, (size_t)w * h * 4);
+    if (!cb->data) { free(cb); return; }
+    wlr_buffer_init(&cb->base, &cairo_pixel_buf_impl, w, h);
+    cairo_surface_t *surf = cairo_image_surface_create_for_data(cb->data, CAIRO_FORMAT_ARGB32, w, h, w * 4);
+    if (cairo_surface_status(surf) != CAIRO_STATUS_SUCCESS) {
+        cairo_surface_destroy(surf);
+        wlr_buffer_drop(&cb->base);
+        return;
+    }
+    cairo_t *cr = cairo_create(surf);
+    cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
+    cairo_set_source_rgba(cr, 0, 0, 0, 0);
+    cairo_paint(cr);
+    cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
+    double line = 1.5 * scale;
+    hint_rounded_rect(cr, line, line, w - 2 * line, h - 2 * line, 14 * scale);
+    cairo_set_source_rgba(cr, 0.063, 0.094, 0.125, 0.95);
+    cairo_fill_preserve(cr);
+    cairo_set_source_rgba(cr, 0.973, 0.761, 0.110, 0.9);
+    cairo_set_line_width(cr, line);
+    cairo_stroke(cr);
+    cairo_select_font_face(cr, "Sans", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
+    cairo_set_font_size(cr, 15.0 * scale);
+    cairo_set_source_rgba(cr, 0.97, 0.97, 0.99, 1);
+    cairo_font_extents_t fe;
+    cairo_font_extents(cr, &fe);
+    cairo_text_extents_t te;
+    cairo_text_extents(cr, text, &te);
+    cairo_move_to(cr, (w - te.x_advance) / 2.0, (h - fe.height) / 2.0 + fe.ascent);
+    cairo_show_text(cr, text);
+    cairo_destroy(cr);
+    cairo_surface_destroy(surf);
+    struct wlr_scene_buffer *node = wlr_scene_buffer_create(parent, &cb->base);
+    wlr_buffer_drop(&cb->base);
+    if (node) wlr_scene_node_set_position(&node->node, x, y);
+}
+
+static void render_menu_busy_notes(struct compositor *comp, struct wlr_scene_tree *parent) {
+    struct side_ctx *sides[SIDE_COUNT_MAX];
+    size_t n_sides = compositor_active_sides(comp, sides);
+    for (size_t i = 0; i < n_sides; i++) {
+        struct side_ctx *ctx = sides[i];
+        char text[48];
+        if (!menu_busy_text(comp, ctx, text, sizeof(text))[0]) continue;
+        double scale = fmax(1.0, fmin(comp->output_height / 1080.0, ctx->width / 640.0));
+        int w = (int)(300 * scale), h = (int)(52 * scale);
+        if (w > ctx->width - 24) w = ctx->width - 24;
+        if (w < 160 || h > ctx->height / 2) continue;
+        /* Centred like the chord hint, but at the bottom edge: the open menu's panel is above it. */
+        make_menu_busy_node(parent, ctx->x + (ctx->width - w) / 2, ctx->y + ctx->height - h - (int)(20 * scale),
+            w, h, scale, text);
     }
 }
 
@@ -7139,7 +7700,22 @@ static void rebuild_scene(struct compositor *comp) {
         side_start_progress_clear(&comp->right);
     }
 
-    if (!shown_side(comp)) {
+    /* QuadPlex: side3 and side4 get the same greeter or "Starting Steam..." screen as Guest in their quadrants. */
+    if (comp->quadplex) {
+        struct side_ctx *extra[2] = {&comp->side3, &comp->side4};
+        for (int i = 0; i < 2; i++) {
+            struct side_ctx *x = extra[i];
+            if (side_is_shown(comp, x) &&
+                    (!x->app_surface || x->recovery_required || x->auth || x->auth_error || x->launch_pending)) {
+                render_side_greeter(comp, x, comp->overlay_tree);
+            } else {
+                x->num_regions = 0;
+                side_start_progress_clear(x);
+            }
+        }
+    }
+
+    if (!shown_side(comp) && !comp->quadplex) {
         char debug_left[128], debug_right[128];
         side_debug_label(&comp->left, 'L', side_state_name(comp->left.state), debug_left, sizeof(debug_left));
         side_debug_label(&comp->right, 'R', side_state_name(comp->right.state), debug_right, sizeof(debug_right));
@@ -7152,6 +7728,7 @@ static void rebuild_scene(struct compositor *comp) {
 
     if (comp->modal_tree) {
         render_management_overlay(comp, comp->modal_tree);
+        render_menu_busy_notes(comp, comp->modal_tree);
         render_menu_hints(comp, comp->modal_tree);   /* each side's own; the other player's menu does not end it */
         screen_bl_note_shown(comp, comp->screen_bl_drawn);
         wlr_scene_node_raise_to_top(&comp->modal_tree->node);
@@ -7167,6 +7744,10 @@ static void rebuild_scene(struct compositor *comp) {
     }
     position_side_cursor(comp, &comp->left, comp->left.x + comp->left.pointer_x, comp->left.y + comp->left.pointer_y);
     position_side_cursor(comp, &comp->right, comp->right.x + comp->right.pointer_x, comp->right.y + comp->right.pointer_y);
+    if (comp->quadplex) {
+        position_side_cursor(comp, &comp->side3, comp->side3.x + comp->side3.pointer_x, comp->side3.y + comp->side3.pointer_y);
+        position_side_cursor(comp, &comp->side4, comp->side4.x + comp->side4.pointer_x, comp->side4.y + comp->side4.pointer_y);
+    }
 }
 
 
@@ -7284,6 +7865,16 @@ static const char *side_account_name(struct side_ctx *ctx) {
         if (!owner || !owner[0]) {
             owner = "guest";
         }
+    } else if (ctx->id == SIDE_SIDE3) {
+        owner = getenv("DOSPLEX_SIDE3_USER");
+        if (!owner || !owner[0]) {
+            owner = "guest2";
+        }
+    } else if (ctx->id == SIDE_SIDE4) {
+        owner = getenv("DOSPLEX_SIDE4_USER");
+        if (!owner || !owner[0]) {
+            owner = "guest3";
+        }
     }
     return owner && owner[0] ? owner : NULL;
 }
@@ -7312,6 +7903,12 @@ static struct side_ctx *pick_side_for_surface(struct compositor *comp,
         }
         if (side_matches_uid(&comp->right, uid)) {
             return &comp->right;
+        }
+        if (comp->quadplex && side_matches_uid(&comp->side3, uid)) {
+            return &comp->side3;
+        }
+        if (comp->quadplex && side_matches_uid(&comp->side4, uid)) {
+            return &comp->side4;
         }
     }
 
@@ -7624,7 +8221,7 @@ static void configure_side_xwayland_surface(struct compositor *comp,
     int target_height = side_logical_height(target);
 
     wlr_log(WLR_INFO, "configuring X11 host window for %s side to %dx%d+0+0",
-        target->id == SIDE_LEFT ? "left" : "right",
+        side_name(target->id),
         target_width, target_height);
     wlr_xwayland_surface_configure(xsurface, 0, 0, target_width, target_height);
     wlr_xwayland_surface_activate(xsurface, true);
@@ -7691,13 +8288,13 @@ static int side_scale_reconfigure(void *data) {
     if (side_window_scale_applied(window)) {
         /* The client applied the scale on its own (or had it before the timer ran): the follow-up is idempotent. */
         wlr_log(WLR_DEBUG, "No configure re-sent to the %s side's surface: it shows %dx%d at scale %d/1000 already",
-            window->ctx->id == SIDE_LEFT ? "left" : "right",
+            side_name(window->ctx->id),
             side_toplevel_width(window->ctx), side_toplevel_height(window->ctx), scale);
         return 0;
     }
     if (window->scale_followups_left <= 0) {
         wlr_log(WLR_DEBUG, "No configure re-sent to the %s side's surface: %d follow-ups were sent for scale %d/1000",
-            window->ctx->id == SIDE_LEFT ? "left" : "right", SCALE_FOLLOWUPS, scale);
+            side_name(window->ctx->id), SCALE_FOLLOWUPS, scale);
         return 0;
     }
     window->scale_followups_left--;
@@ -7709,7 +8306,7 @@ static int side_scale_reconfigure(void *data) {
     window->scale_resent_total++;
     wlr_log(WLR_INFO, "Re-sent configure %dx%d at scale %d/1000 to the %s side's surface",
         side_toplevel_width(window->ctx), side_toplevel_height(window->ctx), scale,
-        window->ctx->id == SIDE_LEFT ? "left" : "right");
+        side_name(window->ctx->id));
     return 0;
 }
 
@@ -7742,7 +8339,7 @@ static void side_set_scene_scale_held(struct side_xdg_window *window, bool hold,
     }
     window->scale_scene_listener_held = hold;
     wlr_log(WLR_INFO, "%s the scene's own output scale updates of the %s side's surface",
-        hold ? "Held back" : "Restored", window->ctx->id == SIDE_LEFT ? "left" : "right");
+        hold ? "Held back" : "Restored", side_name(window->ctx->id));
     if (!hold && resync) scene_surface->outputs_update.notify(&scene_surface->outputs_update, NULL);
 }
 
@@ -7761,7 +8358,7 @@ static void side_send_window_scale(struct side_xdg_window *window) {
     window->scale_followups_left = SCALE_FOLLOWUPS;
     wlr_fractional_scale_v1_notify_scale(window->surface, (double)scale / 1000.0);
     wlr_log(WLR_INFO, "Sent preferred scale %d/1000 to the %s side's surface",
-        scale, window->ctx->id == SIDE_LEFT ? "left" : "right");
+        scale, side_name(window->ctx->id));
     side_schedule_scale_reconfigure(window);
 }
 
@@ -7780,7 +8377,7 @@ static void side_count_scale_update(struct side_xdg_window *window) {
     if (elapsed < 5.0) return;
     if (window->scale_updates > 1 || window->scale_resent > 0) {
         wlr_log(WLR_INFO, "Scene output updates on the %s side's surface: %u in %.1f s, %u configures re-sent "
-            "(%u and %u in all)", window->ctx->id == SIDE_LEFT ? "left" : "right", window->scale_updates, elapsed,
+            "(%u and %u in all)", side_name(window->ctx->id), window->scale_updates, elapsed,
             window->scale_resent, window->scale_updates_total, window->scale_resent_total);
     }
     window->scale_updates = 0;
@@ -7805,7 +8402,7 @@ static void side_scale_outputs_update(struct wl_listener *listener, void *data) 
     if (!window->surface || !window->scale_buffer) return;
     int scale = side_scale_milli(window->ctx);
     const struct wlr_scene_output *primary = window->scale_buffer->primary_output;
-    const char *side = window->ctx->id == SIDE_LEFT ? "left" : "right";
+    const char *side = side_name(window->ctx->id);
     if (!window->scale_update_logged) {
         window->scale_update_logged = true;
         wlr_log(WLR_INFO, "First scene output update on the %s side's surface: primary output %s scale %.3f, side scale %d/1000",
@@ -8257,10 +8854,10 @@ static struct side_scaled_surface *side_scaled_surface_arm(struct side_xdg_windo
     wl_signal_add(&buffer->node.events.destroy, &scaled->buffer_destroy);
     if (surface == window->surface) {
         wlr_log(WLR_INFO, "Scaled scene commits for the %s side's surface at %d/1000",
-            window->ctx->id == SIDE_LEFT ? "left" : "right", side_scale_milli(window->ctx));
+            side_name(window->ctx->id), side_scale_milli(window->ctx));
     } else {
         wlr_log(WLR_DEBUG, "Scaled scene commits for a subsurface of the %s side's surface at %d/1000",
-            window->ctx->id == SIDE_LEFT ? "left" : "right", side_scale_milli(window->ctx));
+            side_name(window->ctx->id), side_scale_milli(window->ctx));
     }
     side_scaled_surface_reconfigure(scaled);
     return scaled;
@@ -8275,7 +8872,7 @@ static void side_restore_scene_commit(struct side_xdg_window *window, bool resyn
         side_scaled_surface_release(scaled, resync);
     }
     wlr_log(WLR_INFO, "Scene commits for the %s side's surface are the scene's again",
-        window->ctx->id == SIDE_LEFT ? "left" : "right");
+        side_name(window->ctx->id));
 }
 
 /* The side's scale, applied to its toplevel's scene tree now and to its commits from now on: a scale
@@ -8415,9 +9012,50 @@ static void side_note_display_contract(struct side_ctx *ctx) {
     ctx->published_scale_mode = side_presented_scale_mode(ctx);
 }
 
+/* One side's object in state.json, in the shape of "left" and "right" (without the comma before it). */
+static void side_state_json(char *out, size_t size, struct side_ctx *ctx, const char *name) {
+    int game_width, game_height;
+    side_effective_game_size(ctx, &game_width, &game_height);
+    struct side_monitor monitor = side_monitor_view(ctx);
+    snprintf(out, size,
+        ",\n  \"%s\": {\"role\": \"%s\", \"x\": %d, \"y\": %d, \"width\": %d, \"height\": %d, \"game_width\": %d, \"game_height\": %d, \"pending_game_width\": %d, \"pending_game_height\": %d, \"game_aspect\": \"%s\", \"pending_game_aspect\": \"%s\", \"native_resolution\": %s, \"pending_native_resolution\": %s, \"display_revision\": %u, \"scale_mode\": \"%s\", \"pending_scale_mode\": \"%s\", \"display_pending\": %s, \"has_app\": %s, \"activity\": \"%s\", \"monitor_width\": %d, \"monitor_height\": %d, \"display_scaled\": %s, \"display_result\": \"%s\"}",
+        name, side_role_name(ctx->role),
+        ctx->x, ctx->y, ctx->width, ctx->height,
+        game_width, game_height,
+        ctx->pending_game_width > 0 ? ctx->pending_game_width : ctx->width,
+        ctx->pending_game_height > 0 ? ctx->pending_game_height : ctx->height,
+        game_resolution_choice_name(ctx->game_resolution_choice),
+        game_resolution_choice_name(ctx->pending_game_resolution_choice),
+        ctx->game_width == 0 ? "true" : "false",
+        ctx->pending_game_width == 0 ? "true" : "false",
+        ctx->display_revision,
+        output_scale_mode_name(side_presented_scale_mode(ctx)),
+        output_scale_mode_name(ctx->pending_scale_mode),
+        ctx->display_pending ? "true" : "false",
+        ctx->app_surface ? "true" : "false",
+        ctx->activity == 2 ? "off" : ctx->activity == 1 ? "standby" : "active",
+        monitor.width, monitor.height, monitor.scaled ? "true" : "false",
+        display_result_name(monitor.result));
+}
+
 static void write_runtime_state(struct compositor *comp) {
     if (!comp) {
         return;
+    }
+
+    /* QuadPlex adds the objects of side3 and side4 after "right"; without it nothing is added. */
+    char extra_sides[2][1536] = {{0}};
+    char busy_text[4][48] = {{0}}, busy_scratch[48];
+    {
+        struct side_ctx *all[4] = {&comp->left, &comp->right, &comp->side3, &comp->side4};
+        for (int i = 0; i < 4; i++)
+            snprintf(busy_text[i], sizeof(busy_text[i]), "%s", menu_busy_text(comp, all[i], busy_scratch, sizeof(busy_scratch)));
+    }
+    if (comp->quadplex) {
+        side_note_display_contract(&comp->side3);
+        side_note_display_contract(&comp->side4);
+        side_state_json(extra_sides[0], sizeof(extra_sides[0]), &comp->side3, "side3");
+        side_state_json(extra_sides[1], sizeof(extra_sides[1]), &comp->side4, "side4");
     }
 
     side_note_display_contract(&comp->left);
@@ -8465,12 +9103,13 @@ static void write_runtime_state(struct compositor *comp) {
         "  \"overlay_owner\": \"%s\",\n"
         "  \"overlay_tab\": %d, \"overlay_confirmation\": %s, \"overlay_confirmation_action\": %d,\n"
         "  \"audio_page\": %d, \"audio_kind\": %d, \"device_page\": %d,\n"
+        "  \"menu_busy\": {\"left\": \"%s\", \"right\": \"%s\", \"side3\": \"%s\", \"side4\": \"%s\"},\n"
         "  \"power_action\": \"%s\", \"power_message\": \"%s\",\n"
         "  \"panel\": \"%s\", \"panel_shown\": %s, \"panel_feedback\": %s,\n"
         "  \"brightness\": %d, \"brightness_controls\": %s,\n"
         "  \"perf\": {\"left\": {\"fps_counter\": \"%s\", \"recording\": %s, \"csv\": \"%s\"}, \"right\": {\"fps_counter\": \"%s\", \"recording\": %s, \"csv\": \"%s\"}},\n"
         "  \"left\": {\"role\": \"%s\", \"x\": %d, \"y\": %d, \"width\": %d, \"height\": %d, \"game_width\": %d, \"game_height\": %d, \"pending_game_width\": %d, \"pending_game_height\": %d, \"game_aspect\": \"%s\", \"pending_game_aspect\": \"%s\", \"native_resolution\": %s, \"pending_native_resolution\": %s, \"display_revision\": %u, \"scale_mode\": \"%s\", \"pending_scale_mode\": \"%s\", \"display_pending\": %s, \"has_app\": %s, \"activity\": \"%s\", \"monitor_width\": %d, \"monitor_height\": %d, \"display_scaled\": %s, \"display_result\": \"%s\"},\n"
-        "  \"right\": {\"role\": \"%s\", \"x\": %d, \"y\": %d, \"width\": %d, \"height\": %d, \"game_width\": %d, \"game_height\": %d, \"pending_game_width\": %d, \"pending_game_height\": %d, \"game_aspect\": \"%s\", \"pending_game_aspect\": \"%s\", \"native_resolution\": %s, \"pending_native_resolution\": %s, \"display_revision\": %u, \"scale_mode\": \"%s\", \"pending_scale_mode\": \"%s\", \"display_pending\": %s, \"has_app\": %s, \"activity\": \"%s\", \"monitor_width\": %d, \"monitor_height\": %d, \"display_scaled\": %s, \"display_result\": \"%s\"}\n"
+        "  \"right\": {\"role\": \"%s\", \"x\": %d, \"y\": %d, \"width\": %d, \"height\": %d, \"game_width\": %d, \"game_height\": %d, \"pending_game_width\": %d, \"pending_game_height\": %d, \"game_aspect\": \"%s\", \"pending_game_aspect\": \"%s\", \"native_resolution\": %s, \"pending_native_resolution\": %s, \"display_revision\": %u, \"scale_mode\": \"%s\", \"pending_scale_mode\": \"%s\", \"display_pending\": %s, \"has_app\": %s, \"activity\": \"%s\", \"monitor_width\": %d, \"monitor_height\": %d, \"display_scaled\": %s, \"display_result\": \"%s\"}%s%s\n"
         "}\n",
         RUNTIME_STATE_CONTRACT_VERSION,
         comp->output ? "true" : "false",
@@ -8489,6 +9128,7 @@ static void write_runtime_state(struct compositor *comp) {
         comp->pending_shared_action != MODAL_ACTION_NONE ? "true" : "false",
         (int)comp->pending_shared_action,
         comp->audio_page, comp->audio_kind, *owner_device_page(comp),
+        busy_text[0], busy_text[1], busy_text[2], busy_text[3],
         comp->power_action, comp->power_message,
         comp->panel_pid > 0 && !comp->panel_closing ? comp->panel_mode : "",
         comp->panel_surface && !comp->panel_closing ? "true" : "false",
@@ -8532,7 +9172,8 @@ static void write_runtime_state(struct compositor *comp) {
         comp->right.app_surface ? "true" : "false",
         comp->right.activity == 2 ? "off" : comp->right.activity == 1 ? "standby" : "active",
         right_monitor.width, right_monitor.height, right_monitor.scaled ? "true" : "false",
-        display_result_name(right_monitor.result));
+        display_result_name(right_monitor.result),
+        extra_sides[0], extra_sides[1]);
     bool failed = ferror(fp) != 0;
     if (fchmod(state_fd, 0644) != 0) failed = true;
     if (fclose(fp) != 0) failed = true;
@@ -8595,6 +9236,19 @@ static void apply_layout(struct compositor *comp) {
             bottom_slot->width = comp->output_width;
             bottom_slot->height = comp->output_height - half_h;
         }
+    } else if (comp->layout == LAYOUT_QUAD) {
+        /* Main top left, Guest top right, side3 bottom left, side4 bottom right; the odd pixel of an odd size goes
+         * to the right and bottom regions. Main and Guest are the left and right sides (QuadPlex fixes them). */
+        int half_w = comp->output_width / 2;
+        int half_h = comp->output_height / 2;
+        struct side_ctx *quad[4] = {&comp->left, &comp->right, &comp->side3, &comp->side4};
+        for (int q = 0; q < 4; q++) {
+            bool right_col = q & 1, bottom_row = q & 2;
+            quad[q]->x = right_col ? half_w : 0;
+            quad[q]->y = bottom_row ? half_h : 0;
+            quad[q]->width = right_col ? comp->output_width - half_w : half_w;
+            quad[q]->height = bottom_row ? comp->output_height - half_h : half_h;
+        }
     } else if (primary && guest) {
         primary->x = 0;
         primary->y = 0;
@@ -8604,34 +9258,54 @@ static void apply_layout(struct compositor *comp) {
         guest->y = 0;
         guest->width = comp->output_width;
         guest->height = comp->output_height;
+        if (comp->quadplex) {
+            /* A player's full screen: side3 and side4 have the whole output too, and only the shown one is drawn. */
+            struct side_ctx *extra[2] = {&comp->side3, &comp->side4};
+            for (int e = 0; e < 2; e++) {
+                extra[e]->x = 0;
+                extra[e]->y = 0;
+                extra[e]->width = comp->output_width;
+                extra[e]->height = comp->output_height;
+            }
+        }
     }
 
-    refresh_side_game_resolution(&comp->left);
-    refresh_side_game_resolution(&comp->right);
+    if (comp->quadplex && (comp->layout == LAYOUT_SPLIT_VERTICAL || comp->layout == LAYOUT_SPLIT_HORIZONTAL)) {
+        /* Player 3 and Player 4 are in Standby and not drawn: they keep the whole output, as in a full screen. */
+        struct side_ctx *extra[2] = {&comp->side3, &comp->side4};
+        for (int e = 0; e < 2; e++) {
+            extra[e]->x = 0;
+            extra[e]->y = 0;
+            extra[e]->width = comp->output_width;
+            extra[e]->height = comp->output_height;
+        }
+    }
+
+    struct side_ctx *active[SIDE_COUNT_MAX];
+    size_t n_active = compositor_active_sides(comp, active);
+    for (size_t i = 0; i < n_active; i++) refresh_side_game_resolution(active[i]);
 
     init_side_logical_output(&comp->left, "dosplex-left", "DosPlex left logical output",
         comp->left.x, comp->left.y, comp->left.width, comp->left.height);
     init_side_logical_output(&comp->right, "dosplex-right", "DosPlex right logical output",
         comp->right.x, comp->right.y, comp->right.width, comp->right.height);
+    if (comp->quadplex) {
+        init_side_logical_output(&comp->side3, "dosplex-side3", "DosPlex side 3 logical output",
+            comp->side3.x, comp->side3.y, comp->side3.width, comp->side3.height);
+        init_side_logical_output(&comp->side4, "dosplex-side4", "DosPlex side 4 logical output",
+            comp->side4.x, comp->side4.y, comp->side4.width, comp->side4.height);
+    }
 
     /* Reapply scale_mode after layout update may have changed viewport dimensions */
-    update_side_logical_dimensions(&comp->left, comp->left.scale_mode);
-    update_side_logical_dimensions(&comp->right, comp->right.scale_mode);
+    for (size_t i = 0; i < n_active; i++) update_side_logical_dimensions(active[i], active[i]->scale_mode);
 
-    configure_side_windows(comp, &comp->left);
-    configure_side_windows(comp, &comp->right);
-    side_zoom_refresh(&comp->left);
-    side_zoom_refresh(&comp->right);
+    for (size_t i = 0; i < n_active; i++) configure_side_windows(comp, active[i]);
+    for (size_t i = 0; i < n_active; i++) side_zoom_refresh(active[i]);
 
-    if (comp->left.side_tree) {
-        wlr_scene_node_set_position(&comp->left.side_tree->node, comp->left.x, comp->left.y);
-        wlr_scene_node_set_enabled(&comp->left.side_tree->node,
-            side_is_shown(comp, &comp->left));
-    }
-    if (comp->right.side_tree) {
-        wlr_scene_node_set_position(&comp->right.side_tree->node, comp->right.x, comp->right.y);
-        wlr_scene_node_set_enabled(&comp->right.side_tree->node,
-            side_is_shown(comp, &comp->right));
+    for (size_t i = 0; i < n_active; i++) {
+        if (!active[i]->side_tree) continue;
+        wlr_scene_node_set_position(&active[i]->side_tree->node, active[i]->x, active[i]->y);
+        wlr_scene_node_set_enabled(&active[i]->side_tree->node, side_is_shown(comp, active[i]));
     }
     if (comp->modal_tree) {
         wlr_scene_node_raise_to_top(&comp->modal_tree->node);
@@ -8644,8 +9318,8 @@ static void apply_layout(struct compositor *comp) {
         comp->known_guest_side = comp->guest_physical_side;
         if (!first) pointer_rehome_after_layout(comp);
     }
-    struct side_ctx *cursor_sides[] = {&comp->left, &comp->right};
-    for (size_t i = 0; i < 2; i++) {
+    struct side_ctx *cursor_sides[SIDE_COUNT_MAX]; size_t n_cursor_sides = compositor_active_sides(comp, cursor_sides);
+    for (size_t i = 0; i < n_cursor_sides; i++) {
         struct side_ctx *ctx = cursor_sides[i];
         if (ctx->pointer_x >= ctx->width) ctx->pointer_x = ctx->width > 0 ? ctx->width - 1 : 0;
         if (ctx->pointer_y >= ctx->height) ctx->pointer_y = ctx->height > 0 ? ctx->height - 1 : 0;
@@ -8660,6 +9334,11 @@ static void apply_layout(struct compositor *comp) {
         side_name(comp->primary_side_id),
         comp->left.width, comp->left.height, comp->left.x, comp->left.y,
         comp->right.width, comp->right.height, comp->right.x, comp->right.y);
+    if (comp->quadplex) {
+        wlr_log(WLR_INFO, "Applied layout=quad side3=%dx%d+%d+%d side4=%dx%d+%d+%d",
+            comp->side3.width, comp->side3.height, comp->side3.x, comp->side3.y,
+            comp->side4.width, comp->side4.height, comp->side4.x, comp->side4.y);
+    }
     write_runtime_state(comp);
     request_redraw(comp);
 }
@@ -8668,7 +9347,7 @@ static void handle_app_unmap(struct wl_listener *listener, void *data) {
     (void)data;
     struct side_ctx *ctx = wl_container_of(listener, ctx, surface_unmap);
     wlr_log(WLR_INFO, "App surface unmapped on %s side",
-            ctx->id == SIDE_LEFT ? "left" : "right");
+            side_name(ctx->id));
     side_clear_app(ctx);
     request_redraw(ctx->comp);
 }
@@ -8677,7 +9356,7 @@ static void handle_app_destroy(struct wl_listener *listener, void *data) {
     (void)data;
     struct side_ctx *ctx = wl_container_of(listener, ctx, surface_destroy);
     wlr_log(WLR_INFO, "App surface destroyed on %s side",
-            ctx->id == SIDE_LEFT ? "left" : "right");
+            side_name(ctx->id));
     side_clear_app(ctx);
     request_redraw(ctx->comp);
 }
@@ -8687,7 +9366,7 @@ static void handle_app_commit(struct wl_listener *listener, void *data) {
     struct side_ctx *ctx = wl_container_of(listener, ctx, surface_commit);
     if (ctx->app_surface) {
         wlr_log(WLR_INFO, "App surface commit on %s side: %dx%d mapped=%d",
-            ctx->id == SIDE_LEFT ? "left" : "right",
+            side_name(ctx->id),
             ctx->app_surface->current.width,
             ctx->app_surface->current.height,
             ctx->app_surface->mapped);
@@ -8782,7 +9461,7 @@ static void side_activate_xwayland_window(struct side_ctx *ctx,
 
     wlr_xwayland_surface_activate(window->xwayland_handle, true);
     wlr_log(WLR_INFO, "Activated XWayland window on %s side",
-        ctx->id == SIDE_LEFT ? "left" : "right");
+        side_name(ctx->id));
 }
 
 static void handle_xwayland_window_commit(struct wl_listener *listener, void *data) {
@@ -8810,7 +9489,7 @@ static void handle_xwayland_window_unmap(struct wl_listener *listener, void *dat
     (void)data;
     struct side_xwayland_window *window = wl_container_of(listener, window, surface_unmap);
     wlr_log(WLR_INFO, "XWayland surface unmapped on %s side",
-        window->ctx->id == SIDE_LEFT ? "left" : "right");
+        side_name(window->ctx->id));
 
     if (window->scene_tree) {
         wlr_scene_node_set_enabled(&window->scene_tree->node, false);
@@ -8827,7 +9506,7 @@ static void handle_xwayland_window_destroy(struct wl_listener *listener, void *d
     (void)data;
     struct side_xwayland_window *window = wl_container_of(listener, window, surface_destroy);
     wlr_log(WLR_INFO, "XWayland surface destroyed on %s side",
-        window->ctx->id == SIDE_LEFT ? "left" : "right");
+        side_name(window->ctx->id));
     side_remove_xwayland_window(window);
 }
 
@@ -8891,7 +9570,7 @@ static void handle_xdg_window_commit(struct wl_listener *listener, void *data) {
             char ts[64]; time_t now; struct tm *tb;
             now = time(NULL); tb = localtime(&now); strftime(ts, sizeof(ts), "%H:%M:%S", tb);
             fprintf(df, "[%s] COMMIT %s surface=%dx%d buf=%dx%d\n",
-                ts, window->ctx->id == SIDE_LEFT ? "left" : "right",
+                ts, side_name(window->ctx->id),
                 window->surface->current.width, window->surface->current.height,
                 window->surface->buffer ? window->surface->buffer->base.width : 0,
                 window->surface->buffer ? window->surface->buffer->base.height : 0);
@@ -8901,7 +9580,7 @@ static void handle_xdg_window_commit(struct wl_listener *listener, void *data) {
 
     wlr_log(WLR_DEBUG, "App surface commit #%d on %s side: %dx%d mapped=%d",
         window->ctx->commit_count,
-        window->ctx->id == SIDE_LEFT ? "left" : "right",
+        side_name(window->ctx->id),
         window->surface->current.width,
         window->surface->current.height,
         window->surface->mapped);
@@ -8951,7 +9630,7 @@ static void handle_xdg_window_fullscreen(struct wl_listener *listener, void *dat
     int lh = side_logical_height(ctx);
 
     wlr_log(WLR_INFO, "Fullscreen requested on %s side — constraining to %dx%d",
-        ctx->id == SIDE_LEFT ? "left" : "right", lw, lh);
+        side_name(ctx->id), lw, lh);
 
     wlr_xdg_toplevel_set_size(window->xdg_surface->toplevel,
         side_toplevel_width(ctx), side_toplevel_height(ctx));
@@ -8963,7 +9642,7 @@ static void handle_xdg_window_fullscreen(struct wl_listener *listener, void *dat
             char ts[64]; time_t now; struct tm *tb;
             now = time(NULL); tb = localtime(&now); strftime(ts, sizeof(ts), "%H:%M:%S", tb);
             fprintf(df, "[%s] FULLSCREEN %s constrained to %dx%d\n",
-                ts, ctx->id == SIDE_LEFT ? "left" : "right", lw, lh);
+                ts, side_name(ctx->id), lw, lh);
             fclose(df);
         }
     }
@@ -9098,7 +9777,7 @@ static void handle_xdg_window_unmap(struct wl_listener *listener, void *data) {
     (void)data;
     struct side_xdg_window *window = wl_container_of(listener, window, surface_unmap);
     wlr_log(WLR_INFO, "App surface unmapped on %s side: toplevel title='%s'",
-        window->ctx->id == SIDE_LEFT ? "left" : "right", side_window_title(window));
+        side_name(window->ctx->id), side_window_title(window));
 
     if (window->scene_tree) {
         wlr_scene_node_set_enabled(&window->scene_tree->node, false);
@@ -9111,8 +9790,7 @@ static void handle_xdg_window_unmap(struct wl_listener *listener, void *data) {
         struct wlr_seat *seat = seat_for_side(window->ctx->comp, window->ctx->id);
         struct wlr_surface *root = window->surface ? wlr_surface_get_root_surface(window->surface) : NULL;
         if (seat && root && (seat->keyboard_state.focused_surface == root ||
-                (seat == window->ctx->comp->seat_primary ? window->ctx->comp->kbd_focus_surface_primary :
-                    window->ctx->comp->kbd_focus_surface_guest) == root)) {
+                seat_kbd_focus_surface(window->ctx->comp, seat) == root)) {
             wlr_seat_keyboard_notify_clear_focus(seat);
             set_kbd_focus_surface(window->ctx->comp, seat, NULL);
         }
@@ -9128,7 +9806,7 @@ static void handle_xdg_window_destroy(struct wl_listener *listener, void *data) 
     (void)data;
     struct side_xdg_window *window = wl_container_of(listener, window, surface_destroy);
     wlr_log(WLR_INFO, "App surface destroyed on %s side",
-        window->ctx->id == SIDE_LEFT ? "left" : "right");
+        side_name(window->ctx->id));
     side_remove_xdg_window(window);
 }
 
@@ -9137,11 +9815,11 @@ static void handle_xwayland_request_configure(struct wl_listener *listener, void
 static void attach_xwayland_surface(struct compositor *comp,
         struct side_ctx *target, struct wlr_xwayland_surface *xsurface) {
     wlr_log(WLR_INFO, "attach_xwayland_surface side=%s xsurface=%p surface=%p",
-        target->id == SIDE_LEFT ? "left" : "right", (void *)xsurface,
+        side_name(target->id), (void *)xsurface,
         xsurface ? (void *)xsurface->surface : NULL);
     if (!xsurface->surface) {
         wlr_log(WLR_DEBUG, "X11 surface for %s side is not yet associated",
-            target->id == SIDE_LEFT ? "left" : "right");
+            side_name(target->id));
         return;
     }
 
@@ -9169,7 +9847,7 @@ static void attach_xwayland_surface(struct compositor *comp,
     window->scene_tree = wlr_scene_tree_create(target->side_tree);
     if (!window->scene_tree) {
         wlr_log(WLR_ERROR, "Failed to create X11 scene tree for %s side",
-            target->id == SIDE_LEFT ? "left" : "right");
+            side_name(target->id));
         wl_list_remove(&window->link);
         free(window);
         return;
@@ -9238,7 +9916,7 @@ static void handle_xwayland_associate(struct wl_listener *listener, void *data) 
     struct wlr_xwayland_surface *xsurface = ctx->pending_xwayland_surface;
 
     wlr_log(WLR_INFO, "handle_xwayland_associate side=%s xsurface=%p surface=%p",
-        ctx->id == SIDE_LEFT ? "left" : "right", (void *)xsurface,
+        side_name(ctx->id), (void *)xsurface,
         xsurface ? (void *)xsurface->surface : NULL);
     (void)data;
     wl_list_remove(&ctx->xwayland_associate.link);
@@ -9262,13 +9940,6 @@ static void handle_xwayland_ready(struct wl_listener *listener, void *data) {
         side_role_name(ctx->role), side_name(ctx->id));
 }
 
-
-static void handle_hud_surface_destroy(struct wl_listener *listener, void *data) {
-    struct compositor *comp = wl_container_of(listener, comp, hud_surface_destroy);
-    comp->hud_surface = NULL;
-    comp->hud_scene_tree = NULL;
-    comp->hud_surface_destroy_armed = false;
-}
 
 /* === The panel: Help and Feedback ===
  *
@@ -9594,6 +10265,10 @@ static void close_management_overlay(struct compositor *comp) {
 /* Guest full screen: Main goes to Standby as Guest does for Full screen, its overlay closes, and Guest is shown
  * and active. Only Main's own choice gets here (a shared action, or the control socket and hud-ipc). */
 static void enter_guest_full_screen(struct compositor *comp) {
+    if (comp->quadplex) {
+        enter_player_full_screen(comp, guest_side(comp));
+        return;
+    }
     struct side_ctx *main_side = primary_side(comp);
     comp->pending_shared_action = MODAL_ACTION_NONE;
     if (main_side) {
@@ -9608,11 +10283,88 @@ static void enter_guest_full_screen(struct compositor *comp) {
     request_redraw(comp);
 }
 
+/* QuadPlex: one player has the whole screen (Guest, Player 3 or Player 4). Every other side, Main included, goes to
+ * Standby, the overlay closes and the player is shown and active. Only Main's own choice gets here (a shared action,
+ * the control socket or hud-ipc). Back to the four quadrants is apply_layout_request(LAYOUT_QUAD). */
+static void enter_player_full_screen(struct compositor *comp, struct side_ctx *player) {
+    if (!comp || !player) return;
+    struct side_ctx *all[SIDE_COUNT_MAX];
+    size_t n_all = compositor_active_sides(comp, all);
+    comp->pending_shared_action = MODAL_ACTION_NONE;
+    for (size_t i = 0; i < n_all; i++) {
+        if (all[i] == player) continue;
+        suspend_overlay_app_input(comp, all[i]);
+        all[i]->activity = 1;
+    }
+    if (comp->management_overlay_visible) close_management_overlay(comp);
+    comp->layout = player->id == SIDE_SIDE3 ? LAYOUT_SINGLE_PLAYER3 : player->id == SIDE_SIDE4 ? LAYOUT_SINGLE_PLAYER4 :
+        LAYOUT_SINGLE_GUEST;
+    comp->output_scale_mode = OUTPUT_SCALE_FIT;
+    if (player->activity != 0) {
+        player->activity = 0;
+        side_ensure_app_keyboard_focus(comp, player);
+    }
+    apply_layout(comp);
+    request_redraw(comp);
+}
+
+/* QuadPlex: back to the four quadrants. Every side is active again, whatever Standby or Off it was in. */
+static void enter_quad(struct compositor *comp) {
+    struct side_ctx *all[SIDE_COUNT_MAX];
+    size_t n_all = compositor_active_sides(comp, all);
+    comp->pending_shared_action = MODAL_ACTION_NONE;
+    comp->layout = LAYOUT_QUAD;
+    comp->output_scale_mode = OUTPUT_SCALE_FIT;
+    for (size_t i = 0; i < n_all; i++) {
+        if (all[i]->activity == 0) continue;
+        all[i]->activity = 0;
+        side_ensure_app_keyboard_focus(comp, all[i]);
+    }
+    apply_layout(comp);
+    request_redraw(comp);
+}
+
+/* QuadPlex: Main and Guest share the screen as in DosPlex (Side by side or Top / bottom), and Player 3 and Player 4
+ * go to Standby. Main left (top) and Guest right (bottom): QuadPlex has no placement. The quad wakes them again. */
+static void enter_quad_split(struct compositor *comp, enum layout_mode layout) {
+    struct side_ctx *extra[2] = {&comp->side3, &comp->side4};
+    comp->pending_shared_action = MODAL_ACTION_NONE;
+    show_main_for_layout(comp);
+    show_guest_for_split(comp);
+    for (int i = 0; i < 2; i++) {
+        if (extra[i]->activity != 0) continue;
+        suspend_overlay_app_input(comp, extra[i]);
+        extra[i]->activity = 1;
+    }
+    if (comp->management_overlay_visible && (comp->management_overlay_owner == SIDE_SIDE3 ||
+            comp->management_overlay_owner == SIDE_SIDE4)) close_management_overlay(comp);
+    comp->layout = layout;
+    comp->output_scale_mode = OUTPUT_SCALE_FIT;
+    apply_layout(comp);
+    request_redraw(comp);
+}
+
+/* QuadPlex: Main alone on the screen through the control socket or hud-ipc, which have no Off to ask for: the
+ * others go to Standby (a side that is Off stays Off). */
+static void enter_main_full_screen_quad(struct compositor *comp) {
+    struct side_ctx *all[SIDE_COUNT_MAX];
+    size_t n_all = compositor_active_sides(comp, all);
+    show_main_for_layout(comp);
+    for (size_t i = 0; i < n_all; i++) {
+        if (all[i] == primary_side(comp) || all[i]->activity != 0) continue;
+        suspend_overlay_app_input(comp, all[i]);
+        all[i]->activity = 1;
+    }
+    comp->layout = LAYOUT_SINGLE;
+    comp->output_scale_mode = OUTPUT_SCALE_FIT;
+    apply_layout(comp);
+    request_redraw(comp);
+}
+
 static void launch_device_hud(struct compositor *comp, struct side_ctx *target) {
     if (!comp || !target || comp->power_action[0]) {
         return;
     }
-
     bool opening = !comp->management_overlay_visible || comp->management_overlay_owner != target->id;
     if (!opening) {
         close_management_overlay(comp);
@@ -9627,7 +10379,6 @@ static void launch_device_hud(struct compositor *comp, struct side_ctx *target) 
         comp->overlay_tab = 0;
         comp->audio_page = 0;
     }
-    comp->hud_target_side = target->id;
     comp->management_overlay_visible = !comp->management_overlay_visible ||
         comp->management_overlay_owner != target->id;
     comp->management_overlay_owner = target->id;
@@ -9650,26 +10401,33 @@ static void launch_device_hud(struct compositor *comp, struct side_ctx *target) 
  * it when `toggle` (a chord) and leaves it open otherwise (OVERLAY <side> opens, it never closes). */
 static void request_overlay(struct compositor *comp, struct side_ctx *target, const char *source, bool toggle) {
     if (!comp || !target) return;
-    const char *who = target->role == SIDE_ROLE_PRIMARY ? "Main" : "Guest";
+    const char *who = role_player_label(target->role);
     if (comp->power_action[0]) {
         wlr_log(WLR_INFO, "Ignoring %s's overlay request (%s): %s is in progress", who, source, comp->power_action);
         return;
     }
     if (!side_may_use_overlay(comp, target)) {
         wlr_log(WLR_INFO, "Ignoring %s's overlay request (%s): %s", who, source,
-            comp->layout == LAYOUT_SINGLE ? "Full screen shows only Main" : "Guest full screen shows only Guest");
+            comp->layout == LAYOUT_SINGLE ? "Full screen shows only Main" :
+            comp->layout == LAYOUT_SINGLE_GUEST ? "Guest full screen shows only Guest" :
+            comp->layout == LAYOUT_SINGLE_PLAYER3 ? "Player 3 full screen shows only Player 3" :
+            "Player 4 full screen shows only Player 4");
         return;
     }
     struct side_ctx *owner = comp->management_overlay_visible ?
         compositor_side_by_id(comp, comp->management_overlay_owner) : NULL;
     if (owner && owner != target) {
         if (target->role != SIDE_ROLE_PRIMARY) {
-            wlr_log(WLR_INFO, "Ignoring Guest's overlay request (%s): Main's overlay is open", source);
+            /* Nobody takes another player's menu, Main's or a player's; only Main does. */
+            wlr_log(WLR_INFO, "Ignoring %s's overlay request (%s): %s's overlay is open", who, source,
+                role_player_label(owner->role));
+            menu_busy_note(comp, target, owner);
+            write_runtime_state(comp);
             return;
         }
-        /* Closing clears Guest's pending confirmation and undoes a device move that waits. */
+        /* Closing clears the player's pending confirmation and undoes a device move that waits. */
         close_management_overlay(comp);
-        wlr_log(WLR_INFO, "Main took the overlay from Guest (%s)", source);
+        wlr_log(WLR_INFO, "Main took the overlay from %s (%s)", role_player_label(owner->role), source);
         launch_device_hud(comp, target);
         /* Also when Main's capture failed and the overlay stays closed. */
         write_runtime_state(comp);
@@ -9687,13 +10445,188 @@ static void request_overlay_chord(struct compositor *comp, struct side_ctx *targ
         menu_hint_learn(comp, target);
 }
 
+/* === Power button wiring === */
+static double boottime_seconds(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_BOOTTIME, &now);
+    return now.tv_sec + now.tv_nsec / 1e9;
+}
+
+static bool power_action_busy(const struct compositor *comp) {
+    return comp->power_action[0] || comp->power_pid > 0;
+}
+
+static const char *power_quiet_text(enum power_quiet_why why) {
+    return why == POWER_QUIET_SUSPEND ? "within 3 s after a suspend DosPlex started" :
+        "within 3 s after the machine resumed";
+}
+
+/* Short press: what Sleep in Main's menu does, in every layout. */
+static void power_button_short(struct compositor *comp) {
+    if (comp->power_action[0] || comp->power_pid > 0) {
+        wlr_log(WLR_INFO, "Power button: short press ignored, a power action is running");
+        return;
+    }
+    wlr_log(WLR_INFO, "Power button: short press -> sleep");
+    if (launch_power_action(comp, "suspend")) {
+        power_button_suspend_started(&comp->power_button, monotonic_seconds());
+        if (comp->management_overlay_visible) close_management_overlay(comp);
+        write_runtime_state(comp);
+        request_redraw(comp);
+    } else {
+        wlr_log(WLR_INFO, "Power button: sleep did not start (%s)",
+            comp->power_message[0] ? comp->power_message : "power actions are not allowed");
+    }
+}
+
+/* Long press: Main's menu on the Session tab, opened the way the menu chord opens it. */
+static void power_button_long(struct compositor *comp) {
+    if (comp->power_action[0] || comp->power_pid > 0) {
+        wlr_log(WLR_INFO, "Power button: long press ignored, a power action is running");
+        return;
+    }
+    struct side_ctx *main_side = primary_side(comp);
+    if (!main_side) return;
+    wlr_log(WLR_INFO, "Power button: long press -> Session menu");
+    request_overlay(comp, main_side, "power button", false);
+    if (comp->management_overlay_visible && comp->management_overlay_owner == main_side->id) {
+        comp->overlay_tab = 2;
+        comp->overlay_focus = 4; /* The Session tab (after Close, Display, Devices, Audio), not the Display tab. */
+        comp->pending_shared_action = MODAL_ACTION_NONE;
+        write_runtime_state(comp);
+        request_redraw(comp);
+    } else {
+        wlr_log(WLR_INFO, "Power button: Main's menu did not open in this layout");
+    }
+}
+
+static int power_button_timer_fired(void *data) {
+    struct compositor *comp = data;
+    if (power_button_timer(&comp->power_button, monotonic_seconds()) == POWER_PRESS_LONG)
+        power_button_long(comp);
+    return 0;
+}
+
+static int power_button_readable(int fd, uint32_t mask, void *data) {
+    struct power_button_device *dev = data;
+    struct compositor *comp = dev->comp;
+    struct input_event ev[16];
+    if (mask & (WL_EVENT_HANGUP | WL_EVENT_ERROR)) {
+        wlr_log(WLR_INFO, "Power button: %s went away", dev->path);
+        if (dev->source) wl_event_source_remove(dev->source);
+        dev->source = NULL;
+        close(dev->fd);
+        dev->fd = -1;
+        return 0;
+    }
+    for (;;) {
+        ssize_t n = read(fd, ev, sizeof(ev));
+        if (n < (ssize_t)sizeof(ev[0])) break;
+        for (size_t i = 0; i < (size_t)n / sizeof(ev[0]); i++) {
+            if (ev[i].type != EV_KEY || ev[i].code != KEY_POWER) continue;
+            double now = monotonic_seconds();
+            if (power_button_clock(&comp->power_button, boottime_seconds(), now))
+                wlr_log(WLR_INFO, "Power button: the machine resumed from sleep");
+            if (ev[i].value == 1 && power_action_busy(comp)) {
+                wlr_log(WLR_INFO, "Power button: press ignored, a power action is running");
+                continue;
+            }
+            enum power_press press = power_button_event(&comp->power_button, ev[i].value, now);
+            if (ev[i].value == 1) {
+                if (comp->power_button.ignored) {
+                    wlr_log(WLR_INFO, "Power button: press ignored, %s",
+                        power_quiet_text(comp->power_button.ignored_why));
+                } else if (comp->power_button_timer) {
+                    wl_event_source_timer_update(comp->power_button_timer,
+                        (int)(POWER_LONG_PRESS_SECONDS * 1000));
+                }
+            } else if (ev[i].value == 0 && comp->power_button_timer) {
+                wl_event_source_timer_update(comp->power_button_timer, 0);
+            }
+            if (press == POWER_PRESS_SHORT) power_button_short(comp);
+            else if (press == POWER_PRESS_LONG) power_button_long(comp);
+        }
+    }
+    return 0;
+}
+
+static bool power_button_tagged(const struct stat *st) {
+    char path[64], line[256];
+    snprintf(path, sizeof(path), "/run/udev/data/c%u:%u", major(st->st_rdev), minor(st->st_rdev));
+    FILE *file = fopen(path, "re");
+    if (!file) return false;
+    bool tagged = false;
+    while (fgets(line, sizeof(line), file))
+        if (strcmp(line, "E:STEAMOS_POWER_BUTTON=1\n") == 0) tagged = true;
+    fclose(file);
+    return tagged;
+}
+
+/* Opens every event device that udev tags STEAMOS_POWER_BUTTON=1 and that has KEY_POWER. Read only, never
+ * grabbed: the host's powerbuttond keeps reading it. A machine without one gets none. */
+static void power_button_start(struct compositor *comp) {
+    struct wl_event_loop *loop = wl_display_get_event_loop(comp->display);
+    DIR *dir = opendir("/dev/input");
+    if (!dir) return;
+    struct dirent *entry;
+    while ((entry = readdir(dir)) && comp->power_button_device_count < POWER_BUTTON_DEVICES_MAX) {
+        if (strncmp(entry->d_name, "event", 5) != 0) continue;
+        char path[64];
+        snprintf(path, sizeof(path), "/dev/input/%s", entry->d_name);
+        struct stat st;
+        if (stat(path, &st) != 0 || !S_ISCHR(st.st_mode) || !power_button_tagged(&st)) continue;
+        int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        if (fd < 0) {
+            wlr_log(WLR_ERROR, "Power button: cannot open %s: %s", path, strerror(errno));
+            continue;
+        }
+        unsigned char keys[KEY_MAX / 8 + 1];
+        memset(keys, 0, sizeof(keys));
+        if (ioctl(fd, EVIOCGBIT(EV_KEY, sizeof(keys)), keys) < 0 ||
+                !(keys[KEY_POWER / 8] & (1 << (KEY_POWER % 8)))) {
+            close(fd);
+            continue;
+        }
+        struct power_button_device *dev = &comp->power_button_devices[comp->power_button_device_count];
+        dev->fd = fd;
+        dev->comp = comp;
+        snprintf(dev->path, sizeof(dev->path), "%s", path);
+        dev->source = wl_event_loop_add_fd(loop, fd, WL_EVENT_READABLE, power_button_readable, dev);
+        if (!dev->source) {
+            wlr_log(WLR_ERROR, "Power button: cannot watch %s", path);
+            close(fd);
+            continue;
+        }
+        comp->power_button_device_count++;
+        wlr_log(WLR_INFO, "Power button: reading %s", path);
+    }
+    closedir(dir);
+    if (comp->power_button_device_count > 0) {
+        comp->power_button_timer = wl_event_loop_add_timer(loop, power_button_timer_fired, comp);
+        power_button_clock(&comp->power_button, boottime_seconds(), monotonic_seconds());
+    }
+}
+
+static void power_button_stop(struct compositor *comp) {
+    for (int i = 0; i < comp->power_button_device_count; i++) {
+        struct power_button_device *dev = &comp->power_button_devices[i];
+        if (dev->source) wl_event_source_remove(dev->source);
+        if (dev->fd >= 0) close(dev->fd);
+    }
+    comp->power_button_device_count = 0;
+    if (comp->power_button_timer) wl_event_source_remove(comp->power_button_timer);
+    comp->power_button_timer = NULL;
+}
+/* === End of power button wiring === */
+
 /* The power progress panel went up. Both sides' applications lose the keyboard focus, so that what they
  * hold down ends with the focus (a client treats a leave as the release of every key); pointer buttons end;
  * and a keyboard that holds keys is not heard again until they are up. The panel's input hold drops the
  * releases that follow, so nothing is left to repeat under it. */
 static void power_panel_input_off(struct compositor *comp) {
-    suspend_overlay_app_input(comp, &comp->left);
-    suspend_overlay_app_input(comp, &comp->right);
+    struct side_ctx *all[SIDE_COUNT_MAX];
+    size_t n_all = compositor_active_sides(comp, all);
+    for (size_t i = 0; i < n_all; i++) suspend_overlay_app_input(comp, all[i]);
 }
 
 /* The power action did not take the machine down: its helper failed, or the deadline passed. The caller has
@@ -9703,7 +10636,9 @@ static void power_panel_input_off(struct compositor *comp) {
  * overlay that was open when Continue was pressed was Main's. */
 static void power_panel_down(struct compositor *comp) {
     struct side_ctx *main_side = primary_side(comp);
-    refocus_side_app(comp, guest_side(comp));
+    struct side_ctx *others[SIDE_COUNT_MAX];
+    size_t n_others = compositor_active_sides(comp, others);
+    for (size_t i = 0; i < n_others; i++) if (others[i] != main_side) refocus_side_app(comp, others[i]);
     refocus_side_app(comp, main_side);
     if (main_side) {
         bool open = comp->management_overlay_visible && comp->management_overlay_owner == main_side->id;
@@ -9713,7 +10648,7 @@ static void power_panel_down(struct compositor *comp) {
     }
     /* Guest's overlay never opens over a power action, so its application only needs the focus back; Main's
      * is handled above, where the overlay that opens again owns the keyboard. */
-    side_ensure_app_keyboard_focus(comp, guest_side(comp));
+    for (size_t i = 0; i < n_others; i++) if (others[i] != main_side) side_ensure_app_keyboard_focus(comp, others[i]);
     write_runtime_state(comp);
     request_redraw(comp);
 }
@@ -9744,8 +10679,7 @@ static void set_dynamic_device_route(struct compositor *comp, const char *device
         return; /* A disconnected row must never select a replacement device. */
     }
     if (strncmp(device_name, "controller:", 11) == 0) {
-        const char *target = mode == main_input_route_mode(comp) ? "main" :
-            mode == guest_input_route_mode(comp) ? "guest" : "unassigned";
+        const char *target = controller_target_for_route(comp, mode);
         if (!request_controller_route(device_name + 11, target))
             wlr_log(WLR_ERROR, "Controller assignment request failed");
         return;
@@ -9841,8 +10775,7 @@ static void finish_device_move(struct compositor *comp, bool keep) {
     enum input_route_mode target = keep ? comp->device_move_target : comp->device_move_previous;
     enum input_route_mode other_target = keep ? comp->device_move_previous : comp->device_move_other_previous;
     if (!strncmp(comp->device_move_key, "controller:", 11)) {
-        const char *role = target == main_input_route_mode(comp) ? "main" :
-            target == guest_input_route_mode(comp) ? "guest" : "unassigned";
+        const char *role = controller_target_for_route(comp, target);
         if (!request_controller_assignment(comp->device_move_key + 11, role,
                 comp->device_move_other[0] ? comp->device_move_other + 11 : NULL,
                 other_target == main_input_route_mode(comp) ? "main" : "guest", false)) {
@@ -9868,6 +10801,8 @@ static int expire_device_move(void *data) {
 static const char *device_move_target_name(struct compositor *comp, const char *key, enum input_route_mode mode) {
     if (mode == main_input_route_mode(comp)) return "Main";
     if (mode == guest_input_route_mode(comp)) return "Guest";
+    if (comp->quadplex && mode == INPUT_ROUTE_SIDE3) return "Player 3";
+    if (comp->quadplex && mode == INPUT_ROUTE_SIDE4) return "Player 4";
     return strncmp(key, "input:", 6) == 0 ? "Shared" : "Unassigned";
 }
 
@@ -9889,7 +10824,8 @@ static void try_device_move(struct compositor *comp, const char *key, enum input
         struct input_device_ctx *input;
         wl_list_for_each(input, &comp->input_devices, link) {
             if (input->route_id != id) continue;
-            previous = configured_route_mode_for_device(comp, input);
+            previous = comp->quadplex ? current_route_mode_for_device(comp, input) :
+                configured_route_mode_for_device(comp, input);
             label = input->device->name ? overlay_input_label(input->device->name) : NULL;
             break;
         }
@@ -9908,8 +10844,7 @@ static void try_device_move(struct compositor *comp, const char *key, enum input
             if (strcmp(controller_text(device, "id"), key + 11)) continue;
             char requested[16];
             if (!read_controller_requested_route(key + 11, requested)) break;
-            previous = !strcmp(requested, "main") ? main_input_route_mode(comp) :
-                !strcmp(requested, "guest") ? guest_input_route_mode(comp) : INPUT_ROUTE_FOLLOW;
+            previous = route_for_controller_target(comp, requested);
             controller_display_name(device, controller_label, sizeof(controller_label));
             label = controller_label;
             break;
@@ -9928,8 +10863,7 @@ static void try_device_move(struct compositor *comp, const char *key, enum input
             comp->overlay_focus = 5; /* Undo first. */
             wlr_log(WLR_INFO, "Devices: %s", comp->device_move_label); /* What the confirmation asks about. */
             if (!strncmp(key, "controller:", 11)) {
-                const char *target = mode == main_input_route_mode(comp) ? "main" :
-                    mode == guest_input_route_mode(comp) ? "guest" : "unassigned";
+                const char *target = controller_target_for_route(comp, mode);
                 if (!request_controller_assignment(key + 11, target, NULL, NULL, true)) finish_device_move(comp, false);
             } else set_dynamic_device_route(comp, key, mode);
         } else if (comp->device_move_timer) {
@@ -9947,6 +10881,10 @@ static void try_device_move(struct compositor *comp, const char *key, enum input
 static void claim_or_release_device(struct compositor *comp, const char *key, bool claim) {
     comp->device_message[0] = 0;
     if (strncmp(key, "controller:", 11) || !controller_key_valid(key + 11)) return;
+    /* Whoever has the menu open is the player who claims or releases: Guest, or Player 3 or 4 in QuadPlex. */
+    struct side_ctx *owner_side = compositor_side_by_id(comp, comp->management_overlay_owner);
+    if (!owner_side || owner_side->role == SIDE_ROLE_PRIMARY) return;
+    const char *mine_target = role_target_name(owner_side->role), *who = role_player_label(owner_side->role);
     struct json_object *inventory = controller_inventory(), *devices = NULL, *version = NULL;
     bool supported = inventory && json_object_object_get_ex(inventory, "assignment_preview", &version) &&
         json_object_get_int(version) == 2;
@@ -9965,23 +10903,27 @@ static void claim_or_release_device(struct compositor *comp, const char *key, bo
     char saved[16];
     if (!listed || !read_controller_requested_route(key + 11, saved)) {
         say_in_devices(comp, "Controllers cannot be changed right now.");
-    } else if (claim && !strcmp(saved, "guest")) {
+    } else if (claim && !strcmp(saved, mine_target)) {
         say_about_controller(comp, named, "is already yours.", "You already have this controller.");
-    } else if (claim && strcmp(saved, "unassigned")) {
+    } else if (claim && strcmp(saved, "unassigned") &&
+            (comp->quadplex || (strcmp(saved, "player3") && strcmp(saved, "player4")))) {
+        /* Outside QuadPlex a controller saved for Player 3 or Player 4 is free (see the Devices list). */
         say_about_controller(comp, named, "belongs to another player.", "Another player has this controller.");
-    } else if (!claim && strcmp(saved, "guest")) {
+    } else if (!claim && strcmp(saved, mine_target)) {
         say_about_controller(comp, named, "is not yours to release.", "That controller is not yours to release.");
     } else if (claim && !awake) {
         say_about_controller(comp, named, "is asleep. Wake it, then claim it.", "Wake the controller, then claim it.");
     } else {
         /* Nothing on Guest's side could operate this menu once its last control is gone, and the other
          * player's controller does not take over an open menu: the menu closes with the release. */
-        bool last = !claim && !guest_control_remains(comp, key);
-        if (!request_controller_route(key + 11, claim ? "guest" : "unassigned")) {
+        bool last = !claim && !player_control_remains(comp, input_route_mode_for_side(comp, owner_side->id), key);
+        if (!request_controller_route(key + 11, claim ? mine_target : "unassigned")) {
             say_about_controller(comp, named, "could not be moved: the assignment was not saved.", "Assignment could not be saved.");
         } else if (last) {
-            say_about_controller(comp, named, "released. That was Guest's last control, so the menu closes.",
-                "Released. That was Guest's last control, so the menu closes.");
+            char rest[120], plain[120];
+            snprintf(rest, sizeof(rest), "released. That was %s's last control, so the menu closes.", who);
+            snprintf(plain, sizeof(plain), "Released. That was %s's last control, so the menu closes.", who);
+            say_about_controller(comp, named, rest, plain);
             close_management_overlay(comp);
         } else {
             if (claim) say_about_controller(comp, named, "claimed. A game that is already running may need a restart to see it.",
@@ -10058,7 +11000,8 @@ static bool handle_management_overlay_click(struct compositor *comp, int x, int 
             confirmed = true;
             comp->pending_shared_action = MODAL_ACTION_NONE;
         }
-        bool shared = action == MODAL_ACTION_SINGLE || action == MODAL_ACTION_SINGLE_GUEST || action == MODAL_ACTION_SINGLE_STANDBY || action == MODAL_ACTION_SINGLE_OFF || action == MODAL_ACTION_SPLIT_VERTICAL ||
+        bool shared = action == MODAL_ACTION_SINGLE || action == MODAL_ACTION_SINGLE_GUEST ||
+            action == MODAL_ACTION_SINGLE_PLAYER3 || action == MODAL_ACTION_SINGLE_PLAYER4 || action == MODAL_ACTION_SINGLE_STANDBY || action == MODAL_ACTION_SINGLE_OFF || action == MODAL_ACTION_SPLIT_VERTICAL ||
             action == MODAL_ACTION_SPLIT_HORIZONTAL || action == MODAL_ACTION_GUEST_LEFT ||
             action == MODAL_ACTION_GUEST_RIGHT || action == MODAL_ACTION_POWER_SLEEP ||
             action == MODAL_ACTION_POWER_RESTART || action == MODAL_ACTION_POWER_SHUTDOWN ||
@@ -10067,9 +11010,16 @@ static bool handle_management_overlay_click(struct compositor *comp, int x, int 
             action == MODAL_ACTION_AUDIO_MIX_OFF || action == MODAL_ACTION_AUDIO_MIX_FULL ||
             action == MODAL_ACTION_AUDIO_MIX_SEPARATED || action == MODAL_ACTION_AUDIO_GENTLE ||
             action == MODAL_ACTION_AUDIO_BALANCED || action == MODAL_ACTION_AUDIO_STRONG;
+        if (comp->quadplex && (action == MODAL_ACTION_GUEST_LEFT || action == MODAL_ACTION_GUEST_RIGHT)) {
+            wlr_log(WLR_INFO, "Layout choice refused: QuadPlex has no placement (Main is left or top)");
+            comp->pending_shared_action = MODAL_ACTION_NONE;
+            request_redraw(comp);
+            return true;
+        }
         if ((shared || action == MODAL_ACTION_DEVICE_LEFT || action == MODAL_ACTION_DEVICE_RIGHT ||
                 action == MODAL_ACTION_DEVICE_FOLLOW || action == MODAL_ACTION_DEVICE_BOTH || action == MODAL_ACTION_SWAP_DEVICE ||
-                action == MODAL_ACTION_FORGET_DEVICE) &&
+                action == MODAL_ACTION_FORGET_DEVICE || action == MODAL_ACTION_QUAD ||
+                action == MODAL_ACTION_DEVICE_SIDE3 || action == MODAL_ACTION_DEVICE_SIDE4) &&
                 (!owner || owner->role != SIDE_ROLE_PRIMARY)) {
             /* Reject even a stale hit region or pending confirmation from a
              * different overlay owner. Placement belongs to the primary user. */
@@ -10171,9 +11121,15 @@ static bool handle_management_overlay_click(struct compositor *comp, int x, int 
         case MODAL_ACTION_SINGLE_OFF:
             comp->pending_shared_action = MODAL_ACTION_NONE;
             show_main_for_layout(comp);
-            if (guest_side(comp)) {
-                suspend_overlay_app_input(comp, guest_side(comp));
-                guest_side(comp)->activity = action == MODAL_ACTION_SINGLE_OFF ? 2 : 1;
+            {
+                /* Everybody but Main: Guest, and Player 3 and Player 4 in QuadPlex. */
+                struct side_ctx *others[SIDE_COUNT_MAX];
+                size_t n_others = compositor_active_sides(comp, others);
+                for (size_t i = 0; i < n_others; i++) {
+                    if (others[i] == primary_side(comp)) continue;
+                    suspend_overlay_app_input(comp, others[i]);
+                    others[i]->activity = action == MODAL_ACTION_SINGLE_OFF ? 2 : 1;
+                }
             }
             comp->layout = LAYOUT_SINGLE;
             comp->output_scale_mode = OUTPUT_SCALE_FIT;
@@ -10182,7 +11138,20 @@ static bool handle_management_overlay_click(struct compositor *comp, int x, int 
         case MODAL_ACTION_SINGLE_GUEST:
             enter_guest_full_screen(comp);
             break;
+        case MODAL_ACTION_SINGLE_PLAYER3:
+            enter_player_full_screen(comp, &comp->side3);
+            break;
+        case MODAL_ACTION_SINGLE_PLAYER4:
+            enter_player_full_screen(comp, &comp->side4);
+            break;
+        case MODAL_ACTION_QUAD:
+            apply_layout_request(comp, LAYOUT_QUAD);
+            break;
         case MODAL_ACTION_SPLIT_VERTICAL:
+            if (comp->quadplex) {
+                enter_quad_split(comp, LAYOUT_SPLIT_VERTICAL);
+                break;
+            }
             show_main_for_layout(comp);
             show_guest_for_split(comp);
             comp->layout = LAYOUT_SPLIT_VERTICAL;
@@ -10190,6 +11159,10 @@ static bool handle_management_overlay_click(struct compositor *comp, int x, int 
             apply_layout(comp);
             break;
         case MODAL_ACTION_SPLIT_HORIZONTAL:
+            if (comp->quadplex) {
+                enter_quad_split(comp, LAYOUT_SPLIT_HORIZONTAL);
+                break;
+            }
             show_main_for_layout(comp);
             show_guest_for_split(comp);
             comp->layout = LAYOUT_SPLIT_HORIZONTAL;
@@ -10236,6 +11209,12 @@ static bool handle_management_overlay_click(struct compositor *comp, int x, int 
         case MODAL_ACTION_DEVICE_RIGHT:
             try_device_move(comp, region->device_name, guest_input_route_mode(comp));
             break;
+        case MODAL_ACTION_DEVICE_SIDE3:
+            try_device_move(comp, region->device_name, INPUT_ROUTE_SIDE3);
+            break;
+        case MODAL_ACTION_DEVICE_SIDE4:
+            try_device_move(comp, region->device_name, INPUT_ROUTE_SIDE4);
+            break;
         case MODAL_ACTION_FORGET_DEVICE:
             comp->pending_shared_action = MODAL_ACTION_NONE;
             if (owner && owner->role == SIDE_ROLE_PRIMARY) forget_controller(comp, comp->pending_forget_key);
@@ -10261,14 +11240,19 @@ static bool handle_management_overlay_click(struct compositor *comp, int x, int 
             side_ensure_app_keyboard_focus(comp, owner);
             break;
         case MODAL_ACTION_RESET_ALL:
-            if (!request_side_restart("left") || !request_side_restart("right")) {
-                wlr_log(WLR_ERROR, "Reset both: restart request failed: %s", strerror(errno));
+            {
+                /* Both sides, or all four in QuadPlex; every request is made even if one fails. */
+                struct side_ctx *all[SIDE_COUNT_MAX];
+                size_t n_all = compositor_active_sides(comp, all);
+                bool requested = true;
+                for (size_t i = 0; i < n_all; i++) {
+                    if (!request_side_restart(side_name(all[i]->id))) requested = false;
+                    all[i]->display_revision++;
+                }
+                if (!requested) wlr_log(WLR_ERROR, "Reset all: restart request failed: %s", strerror(errno));
+                comp->management_overlay_visible = false;
+                for (size_t i = 0; i < n_all; i++) side_ensure_app_keyboard_focus(comp, all[i]);
             }
-            comp->left.display_revision++;
-            comp->right.display_revision++;
-            comp->management_overlay_visible = false;
-            side_ensure_app_keyboard_focus(comp, &comp->left);
-            side_ensure_app_keyboard_focus(comp, &comp->right);
             break;
         case MODAL_ACTION_POWER_SLEEP:
         case MODAL_ACTION_POWER_RESTART:
@@ -10327,25 +11311,7 @@ static bool handle_overlay_key(struct compositor *comp, struct side_ctx *target,
         if (keycode == KEY_TAB) {
             comp->overlay_focus = (comp->overlay_focus + (shift ? count - 1 : 1)) % count;
         } else if (keycode == KEY_LEFT || keycode == KEY_RIGHT || keycode == KEY_UP || keycode == KEY_DOWN) {
-            struct modal_region *from = &comp->modal_regions[comp->overlay_focus];
-            int fx = from->x + from->w / 2, fy = from->y + from->h / 2;
-            long best = 0x7fffffff;
-            int selected = comp->overlay_focus;
-            for (int i = 0; i < count; i++) {
-                struct modal_region *to = &comp->modal_regions[i];
-                int dx = to->x + to->w / 2 - fx, dy = to->y + to->h / 2 - fy;
-                int forward = keycode == KEY_LEFT ? -dx : keycode == KEY_RIGHT ? dx : keycode == KEY_UP ? -dy : dy;
-                /* Prefer controls whose span crosses the navigation axis.
-                 * Center-only distances skip wide buttons between rows of
-                 * narrow buttons (notably Main placement in Session). */
-                int cross = (keycode == KEY_LEFT || keycode == KEY_RIGHT) ?
-                    (fy < to->y ? to->y - fy : fy > to->y + to->h ? fy - to->y - to->h : 0) :
-                    (fx < to->x ? to->x - fx : fx > to->x + to->w ? fx - to->x - to->w : 0);
-                if (forward <= 0) continue;
-                long distance = (cross ? 100000L : 0) + forward + 4L * cross;
-                if (distance < best) { best = distance; selected = i; }
-            }
-            comp->overlay_focus = selected;
+            comp->overlay_focus = overlay_nav_pick(comp->modal_regions, count, comp->overlay_focus, keycode);
         } else if (keycode == KEY_ENTER || keycode == KEY_KPENTER || keycode == KEY_SPACE) {
             struct modal_region region = comp->modal_regions[comp->overlay_focus];
             handle_management_overlay_click(comp, region.x + region.w / 2, region.y + region.h / 2);
@@ -10363,6 +11329,8 @@ static struct side_ctx *side_for_input_route(struct compositor *comp,
      * transferring an assigned keyboard/controller to the other account. */
     if (mode == INPUT_ROUTE_LEFT) return &comp->left;
     if (mode == INPUT_ROUTE_RIGHT) return &comp->right;
+    if (comp->quadplex && mode == INPUT_ROUTE_SIDE3) return &comp->side3;
+    if (comp->quadplex && mode == INPUT_ROUTE_SIDE4) return &comp->side4;
     return side_at_point(comp, comp->cursor_x, comp->cursor_y);
 }
 
@@ -10380,7 +11348,7 @@ static struct side_ctx *resolve_input_target(struct compositor *comp, struct inp
     if (mode == INPUT_ROUTE_LEFT) {
         return side_for_input_route(comp, mode);
     }
-    if (mode == INPUT_ROUTE_RIGHT) {
+    if (mode == INPUT_ROUTE_RIGHT || mode == INPUT_ROUTE_SIDE3 || mode == INPUT_ROUTE_SIDE4) {
         return side_for_input_route(comp, mode);
     }
     return side_for_role(comp, input->target_role);
@@ -10440,6 +11408,30 @@ static void dev_scene_report(struct side_ctx *side) {
 
 /* Apply one of the four layouts. The LAYOUT hud-ipc command and the control socket both end here. */
 static bool apply_layout_request(struct compositor *comp, enum layout_mode layout) {
+    if (comp->quadplex) {
+        /* QuadPlex has the quad, Main and Guest side by side or top / bottom, and one player's full screen (Main's,
+         * Guest's, Player 3's or Player 4's). Every side that is not on the screen is in Standby; the quad wakes all. */
+        if (layout == LAYOUT_QUAD) {
+            if (comp->layout != LAYOUT_QUAD) enter_quad(comp);
+            return true;
+        }
+        if (layout == LAYOUT_SINGLE) {
+            enter_main_full_screen_quad(comp);
+            return true;
+        }
+        if (layout == LAYOUT_SINGLE_GUEST || layout == LAYOUT_SINGLE_PLAYER3 || layout == LAYOUT_SINGLE_PLAYER4) {
+            enter_player_full_screen(comp, layout == LAYOUT_SINGLE_PLAYER3 ? &comp->side3 :
+                layout == LAYOUT_SINGLE_PLAYER4 ? &comp->side4 : guest_side(comp));
+            return true;
+        }
+        if (layout == LAYOUT_SPLIT_VERTICAL || layout == LAYOUT_SPLIT_HORIZONTAL) {
+            enter_quad_split(comp, layout);
+            return true;
+        }
+        wlr_log(WLR_INFO, "Layout request refused: %s is not available in QuadPlex (the layout stays %s)",
+            layout_mode_name(layout), layout_mode_name(comp->layout));
+        return false;
+    }
     if (layout == LAYOUT_SINGLE) {
         show_main_for_layout(comp);
         comp->layout = LAYOUT_SINGLE;
@@ -10468,7 +11460,8 @@ static bool apply_layout_request(struct compositor *comp, enum layout_mode layou
  *   request: 'D' 'P' 'X' 'C'  version  command  argument  0
  *   reply:   'D' 'P' 'X' 'R'  version  status   value     0
  *
- * version is 1. command 1 = SET_LAYOUT, argument 1 single, 2 vertical, 3 horizontal, 4 guest (Guest full screen); the reply value is
+ * version is 1. command 1 = SET_LAYOUT, argument 1 single, 2 vertical, 3 horizontal, 4 guest (Guest full screen); with --quadplex also
+ * 5 quad, 6 player3 and 7 player4 (that player's full screen), and 2 and 3 show Main and Guest only; the reply value is
  * the layout now in effect (same numbers). status 0 ok, 1 bad request, 2 denied, 3 unsupported version.
  * command 2 = SET_BRIGHTNESS, argument 0..100 (a percent; 0 means the minimum, 5 %): the reply value is the percent
  * now in effect. command 3 = GET_BRIGHTNESS, argument 0: the reply value is the percent now. Both answer status 4
@@ -10510,7 +11503,8 @@ enum { CONTROL_OK = 0, CONTROL_BAD_REQUEST = 1, CONTROL_DENIED = 2, CONTROL_BAD_
 
 static int control_layout_number(enum layout_mode layout) {
     return layout == LAYOUT_SINGLE ? 1 : layout == LAYOUT_SPLIT_VERTICAL ? 2 :
-        layout == LAYOUT_SINGLE_GUEST ? 4 : 3;
+        layout == LAYOUT_SINGLE_GUEST ? 4 : layout == LAYOUT_QUAD ? 5 :
+        layout == LAYOUT_SINGLE_PLAYER3 ? 6 : layout == LAYOUT_SINGLE_PLAYER4 ? 7 : 3;
 }
 
 static int handle_control_readable(int fd, uint32_t mask, void *data) {
@@ -10533,10 +11527,14 @@ static int handle_control_readable(int fd, uint32_t mask, void *data) {
             /* leave BAD_REQUEST */
         } else if (request[4] != CONTROL_VERSION) {
             reply[5] = CONTROL_BAD_VERSION;
-        } else if (request[5] == CONTROL_CMD_SET_LAYOUT && request[6] >= 1 && request[6] <= 4) {
+        } else if (request[5] == CONTROL_CMD_SET_LAYOUT && request[6] >= 1 && request[6] <= 7) {
+            /* 5, 6 and 7 (quad, Player 3 and Player 4 full screen) exist only in QuadPlex; apply_layout_request
+             * refuses 2 and 3 there and 5, 6 and 7 elsewhere. */
             enum layout_mode layout = request[6] == 1 ? LAYOUT_SINGLE :
                 request[6] == 2 ? LAYOUT_SPLIT_VERTICAL :
-                request[6] == 4 ? LAYOUT_SINGLE_GUEST : LAYOUT_SPLIT_HORIZONTAL;
+                request[6] == 4 ? LAYOUT_SINGLE_GUEST : request[6] == 5 ? LAYOUT_QUAD :
+                request[6] == 6 ? LAYOUT_SINGLE_PLAYER3 : request[6] == 7 ? LAYOUT_SINGLE_PLAYER4 :
+                LAYOUT_SPLIT_HORIZONTAL;
             if (apply_layout_request(comp, layout)) {
                 reply[5] = CONTROL_OK;
                 wlr_log(WLR_INFO, "Control socket: layout %s", layout_mode_name(layout));
@@ -10641,8 +11639,8 @@ static int handle_hud_ipc_readable(int fd, uint32_t mask, void *data) {
         char side_text[8], extra;
         int milli;
         if (sscanf(buf + 15, "%7s %d %c", side_text, &milli, &extra) == 2 &&
-                (strcmp(side_text, "left") == 0 || strcmp(side_text, "right") == 0)) {
-            side_set_desktop_scale(strcmp(side_text, "left") == 0 ? &comp->left : &comp->right, milli);
+                side_by_name(comp, side_text)) {
+            side_set_desktop_scale(side_by_name(comp, side_text), milli);
             request_redraw(comp);
         }
         return 1;
@@ -10656,7 +11654,7 @@ static int handle_hud_ipc_readable(int fd, uint32_t mask, void *data) {
         unsigned revision;
         int width, height;
         if (sscanf(buf + 17, "%7s %u %d %d %15s %c", side_text, &revision, &width, &height, result_text, &extra) == 5 &&
-                (strcmp(side_text, "left") == 0 || strcmp(side_text, "right") == 0) &&
+                side_by_name(comp, side_text) &&
                 width >= 0 && width <= 16384 && height >= 0 && height <= 16384 &&
                 display_result_parse(result_text) != DISPLAY_RESULT_NONE) {
             struct session_snapshot report = {0};
@@ -10665,7 +11663,7 @@ static int handle_hud_ipc_readable(int fd, uint32_t mask, void *data) {
             report.display_applied_width = width;
             report.display_applied_height = height;
             report.display_result = display_result_parse(result_text);
-            side_take_display_report(strcmp(side_text, "left") == 0 ? &comp->left : &comp->right, &report);
+            side_take_display_report(side_by_name(comp, side_text), &report);
             write_runtime_state(comp);
             request_redraw(comp);
         }
@@ -10699,8 +11697,7 @@ static int handle_hud_ipc_readable(int fd, uint32_t mask, void *data) {
 
     /* DEV_PERF <left|right>: one INFO line with the side's frame counting and the counter's text, for the tests. */
     if (comp->config.test_hooks && strncmp(buf, "DEV_PERF ", 9) == 0) {
-        struct side_ctx *side = strcmp(buf + 9, "left") == 0 ? &comp->left :
-            strcmp(buf + 9, "right") == 0 ? &comp->right : NULL;
+        struct side_ctx *side = side_by_name(comp, buf + 9);
         if (side) {
             uint64_t now = perf_now_ns();
             struct perf_stats stats;
@@ -10729,8 +11726,7 @@ static int handle_hud_ipc_readable(int fd, uint32_t mask, void *data) {
         bool fps = buf[0] == 'F';
         char side_text[16], value[16], extra;
         if (sscanf(buf + (fps ? 4 : 7), "%15s %15s %c", side_text, value, &extra) != 2) return 1;
-        struct side_ctx *target = strcmp(side_text, "left") == 0 ? &comp->left :
-            strcmp(side_text, "right") == 0 ? &comp->right : NULL;
+        struct side_ctx *target = side_by_name(comp, side_text);
         enum fps_mode mode;
         if (!target) return 1;
         if (fps && fps_mode_parse(value, &mode)) perf_set_mode(comp, target, mode);
@@ -10739,8 +11735,7 @@ static int handle_hud_ipc_readable(int fd, uint32_t mask, void *data) {
     }
 
     if (comp->config.test_hooks && strncmp(buf, "DEV_SCENE ", 10) == 0) {
-        struct side_ctx *side = strcmp(buf + 10, "left") == 0 ? &comp->left :
-            strcmp(buf + 10, "right") == 0 ? &comp->right : NULL;
+        struct side_ctx *side = side_by_name(comp, buf + 10);
         if (side) dev_scene_report(side);
         return 1;
     }
@@ -10778,8 +11773,7 @@ static int handle_hud_ipc_readable(int fd, uint32_t mask, void *data) {
             wlr_log(WLR_ERROR, "Ignoring CHORD: the compositor was not started with --test-hooks");
             return 1;
         }
-        struct side_ctx *target = strcmp(buf + 6, "left") == 0 ? &comp->left :
-            strcmp(buf + 6, "right") == 0 ? &comp->right : NULL;
+        struct side_ctx *target = side_by_name(comp, buf + 6);
         if (target) request_overlay_chord(comp, target, "CHORD test hook");
         return 1;
     }
@@ -10787,8 +11781,7 @@ static int handle_hud_ipc_readable(int fd, uint32_t mask, void *data) {
     if (strncmp(buf, "MENU ", 5) == 0) {
         char side[16], action[16], extra;
         if (sscanf(buf + 5, "%15s %15s %c", side, action, &extra) != 2) return 1;
-        struct side_ctx *target = strcmp(side, "left") == 0 ? &comp->left :
-            strcmp(side, "right") == 0 ? &comp->right : NULL;
+        struct side_ctx *target = side_by_name(comp, side);
         if (!target) return 1;
         /* The chord decides who gets the overlay (Main takes it from Guest, never the reverse). */
         if (strcmp(action, "toggle") == 0) {
@@ -10826,10 +11819,18 @@ static int handle_hud_ipc_readable(int fd, uint32_t mask, void *data) {
             apply_layout_request(comp, LAYOUT_SPLIT_VERTICAL);
         } else if (strcmp(layout, "horizontal") == 0) {
             apply_layout_request(comp, LAYOUT_SPLIT_HORIZONTAL);
+        } else if (comp->quadplex && strcmp(layout, "quad") == 0) {
+            apply_layout_request(comp, LAYOUT_QUAD);
+        } else if (comp->quadplex && strcmp(layout, "player3") == 0) {
+            apply_layout_request(comp, LAYOUT_SINGLE_PLAYER3);
+        } else if (comp->quadplex && strcmp(layout, "player4") == 0) {
+            apply_layout_request(comp, LAYOUT_SINGLE_PLAYER4);
         } else {
             wlr_log(WLR_ERROR, "Invalid layout in LAYOUT command: %s", layout);
             request_redraw(comp);
         }
+    } else if (strncmp(buf, "GUEST ", 6) == 0 && comp->quadplex) {
+        wlr_log(WLR_INFO, "GUEST command refused: Guest's place is fixed in QuadPlex");
     } else if (strncmp(buf, "GUEST ", 6) == 0) {
         char *side = buf + 6;
         if (strcmp(side, "left") == 0 || strcmp(side, "top") == 0 || strcmp(side, "up") == 0) {
@@ -10845,8 +11846,7 @@ static int handle_hud_ipc_readable(int fd, uint32_t mask, void *data) {
     } else if (strncmp(buf, "RESOLUTION ", 11) == 0) {
         char side[16], preset[16], extra;
         if (sscanf(buf + 11, "%15s %15s %c", side, preset, &extra) != 2) return 1;
-        struct side_ctx *target = strcmp(side, "left") == 0 ? &comp->left :
-            strcmp(side, "right") == 0 ? &comp->right : NULL;
+        struct side_ctx *target = side_by_name(comp, side);
         if (!target) return 1;
         if (strcmp(preset, "native") == 0) set_side_game_aspect(target, GAME_RESOLUTION_NATIVE);
         else if (strcmp(preset, "720p") == 0) set_side_game_resolution(target, 1280, 720);
@@ -10854,8 +11854,7 @@ static int handle_hud_ipc_readable(int fd, uint32_t mask, void *data) {
     } else if (strncmp(buf, "ASPECT ", 7) == 0) {
         char side[16], preset[16], extra;
         if (sscanf(buf + 7, "%15s %15s %c", side, preset, &extra) != 2) return 1;
-        struct side_ctx *target = strcmp(side, "left") == 0 ? &comp->left :
-            strcmp(side, "right") == 0 ? &comp->right : NULL;
+        struct side_ctx *target = side_by_name(comp, side);
         if (!target) return 1;
         if (strcmp(preset, "native") == 0) set_side_game_aspect(target, GAME_RESOLUTION_NATIVE);
         else if (strcmp(preset, "16:9") == 0) set_side_game_aspect(target, GAME_RESOLUTION_16_9);
@@ -10865,8 +11864,7 @@ static int handle_hud_ipc_readable(int fd, uint32_t mask, void *data) {
                strncmp(buf, "DISPLAY_CANCEL ", 15) == 0) {
         bool apply = strncmp(buf, "DISPLAY_APPLY ", 14) == 0;
         const char *side = buf + (apply ? 14 : 15);
-        struct side_ctx *target = strcmp(side, "left") == 0 ? &comp->left :
-            strcmp(side, "right") == 0 ? &comp->right : NULL;
+        struct side_ctx *target = side_by_name(comp, side);
         if (apply) apply_side_display(target);
         else cancel_side_display(target);
     } else if (strncmp(buf, "SCALE ", 6) == 0) {
@@ -10898,8 +11896,8 @@ static int handle_hud_ipc_readable(int fd, uint32_t mask, void *data) {
         close_management_overlay(comp);
         write_runtime_state(comp);
         request_redraw(comp);
-    } else if (strcmp(buf, "OVERLAY left") == 0 || strcmp(buf, "OVERLAY right") == 0) {
-        struct side_ctx *target = strcmp(buf + 8, "left") == 0 ? &comp->left : &comp->right;
+    } else if (strncmp(buf, "OVERLAY ", 8) == 0 && side_by_name(comp, buf + 8)) {
+        struct side_ctx *target = side_by_name(comp, buf + 8);
         /* The same decision as the chords: Main takes the overlay from Guest (and Guest's pending action and
          * device move end), Guest never takes or keeps Main's, Full screen shows only Main, and the power
          * progress panel stays. */
@@ -11030,37 +12028,6 @@ static void handle_new_xdg_surface(struct wl_listener *listener, void *data) {
         return;
     }
 
-    if (xdg_surface->toplevel && xdg_surface->toplevel->app_id &&
-        strcmp(xdg_surface->toplevel->app_id, "dosplex-hud") == 0) {
-        wlr_log(WLR_INFO, "Mapping HUD surface");
-        struct side_ctx *hud_side = compositor_side_by_id(comp, comp->hud_target_side);
-        comp->hud_surface = xdg_surface->surface;
-        comp->hud_scene_tree = wlr_scene_xdg_surface_create(
-            comp->modal_tree ? comp->modal_tree : comp->overlay_tree, xdg_surface);
-        if (comp->hud_scene_tree) {
-            wlr_scene_node_set_position(&comp->hud_scene_tree->node,
-                hud_side ? hud_side->x : 0, hud_side ? hud_side->y : 0);
-            wlr_scene_node_raise_to_top(&comp->hud_scene_tree->node);
-        }
-        if (hud_side) {
-            wlr_xdg_toplevel_set_size(xdg_surface->toplevel,
-                hud_side->width, hud_side->height);
-        }
-        wlr_xdg_toplevel_set_activated(xdg_surface->toplevel, true);
-        wlr_xdg_surface_schedule_configure(xdg_surface);
-
-        if (!comp->hud_surface_destroy_armed) {
-            comp->hud_surface_destroy.notify = handle_hud_surface_destroy;
-            wl_signal_add(&xdg_surface->surface->events.destroy, &comp->hud_surface_destroy);
-            comp->hud_surface_destroy_armed = true;
-        }
-
-        struct wlr_seat *seat = seat_for_side(comp, comp->hud_target_side);
-        set_kbd_focus_surface(comp, seat, xdg_surface->surface);
-        wlr_seat_pointer_notify_enter(seat, xdg_surface->surface, comp->cursor_x, comp->cursor_y);
-        return;
-    }
-
     struct side_ctx *target = pick_side_for_surface(comp, xdg_surface->surface);
 
     if (xdg_surface->toplevel) {
@@ -11085,7 +12052,7 @@ static void handle_new_xdg_surface(struct wl_listener *listener, void *data) {
     }
 
     wlr_log(WLR_INFO, "Assigning new xdg_toplevel to %s side",
-            target->id == SIDE_LEFT ? "left" : "right");
+            side_name(target->id));
 
     /* Allow multiple windows per side. We no longer clear existing apps here. */
 
@@ -11107,7 +12074,7 @@ static void handle_new_xdg_surface(struct wl_listener *listener, void *data) {
     wlr_xdg_toplevel_set_activated(xdg_surface->toplevel, true);
     wlr_xdg_surface_schedule_configure(xdg_surface);
     wlr_log(WLR_INFO, "Configured host xdg_toplevel for %s side to %dx%d+%d+0",
-        target->id == SIDE_LEFT ? "left" : "right",
+        side_name(target->id),
         target_lw, target_lh, side_physical_origin_x(target));
 
     if (dosplex_file_debug_enabled()) {
@@ -11116,7 +12083,7 @@ static void handle_new_xdg_surface(struct wl_listener *listener, void *data) {
             char ts[64]; time_t now; struct tm *tb;
             now = time(NULL); tb = localtime(&now); strftime(ts, sizeof(ts), "%H:%M:%S", tb);
             fprintf(df, "[%s] set_size %s=%dx%d (logical=%dx%d physical=%dx%d)\n",
-                ts, target->id == SIDE_LEFT ? "left" : "right",
+                ts, side_name(target->id),
                 target_lw, target_lh,
                 target->logical_output.logical_width, target->logical_output.logical_height,
                 target->width, target->height);
@@ -11127,7 +12094,7 @@ static void handle_new_xdg_surface(struct wl_listener *listener, void *data) {
     struct side_xdg_window *window = calloc(1, sizeof(*window));
     if (!window) {
         wlr_log(WLR_ERROR, "Failed to allocate xdg window tracking for %s side",
-            target->id == SIDE_LEFT ? "left" : "right");
+            side_name(target->id));
         return;
     }
 
@@ -11174,7 +12141,7 @@ static void handle_new_xdg_surface(struct wl_listener *listener, void *data) {
     if (!target->app_surface) {
         target->app_surface = xdg_surface->surface;
         wlr_log(WLR_INFO, "Set app_surface for %s side (xdg_toplevel)",
-            target->id == SIDE_LEFT ? "left" : "right");
+            side_name(target->id));
     }
     clock_gettime(CLOCK_MONOTONIC, &window->assigned);
     side_arm_map_watchdog(window);
@@ -11191,12 +12158,12 @@ static void handle_new_xwayland_surface(struct wl_listener *listener, void *data
     /* Accept all windows including popups (override_redirect) */
 
     wlr_log(WLR_INFO, "Assigning X11 window to %s side (window_id=%u, popup=%d)",
-            target->id == SIDE_LEFT ? "left" : "right", xsurface->window_id,
+            side_name(target->id), xsurface->window_id,
             xsurface->override_redirect);
 
     if (!xsurface->surface) {
         wlr_log(WLR_INFO, "Waiting for X11 surface association on %s side",
-            target->id == SIDE_LEFT ? "left" : "right");
+            side_name(target->id));
         target->pending_xwayland_surface = xsurface;
         target->xwayland_associate.notify = handle_xwayland_associate;
         wl_signal_add(&xsurface->events.associate, &target->xwayland_associate);
@@ -11222,9 +12189,9 @@ static void handle_pointer_click(struct compositor *comp, int x, int y,
     if (!pressed || button != BTN_LEFT) return;
     note_activity(comp);
 
-    struct side_ctx *sides[] = {&comp->left, &comp->right};
+    struct side_ctx *sides[SIDE_COUNT_MAX]; size_t n_sides = compositor_active_sides(comp, sides);
 
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; i < (int)n_sides; i++) {
         struct side_ctx *ctx = sides[i];
         struct ui_region *region = find_region_at(ctx, x, y);
 
@@ -11234,14 +12201,14 @@ static void handle_pointer_click(struct compositor *comp, int x, int y,
         case UIelem_USERNAME:
             ctx->focused = UIelem_USERNAME;
             wlr_log(WLR_INFO, "Focused username field on %s",
-                    ctx->id == SIDE_LEFT ? "left" : "right");
+                    side_name(ctx->id));
             request_redraw(comp);
             break;
 
         case UIelem_PASSWORD:
             ctx->focused = UIelem_PASSWORD;
             wlr_log(WLR_INFO, "Focused password field on %s",
-                    ctx->id == SIDE_LEFT ? "left" : "right");
+                    side_name(ctx->id));
             request_redraw(comp);
             break;
 
@@ -11256,7 +12223,7 @@ static void handle_pointer_click(struct compositor *comp, int x, int y,
                     break;
                 }
                 wlr_log(WLR_INFO, "Sign In clicked on %s (user=%s)",
-                        ctx->id == SIDE_LEFT ? "left" : "right",
+                        side_name(ctx->id),
                         ctx->username);
                 if (ctx->username[0] && ctx->password[0]) {
                     call_auth_helper(ctx, "login", ctx->username, ctx->password);
@@ -11270,7 +12237,7 @@ static void handle_pointer_click(struct compositor *comp, int x, int y,
 
         case UIelem_SIGNOUT:
             wlr_log(WLR_INFO, "Sign Out clicked on %s",
-                    ctx->id == SIDE_LEFT ? "left" : "right");
+                    side_name(ctx->id));
             call_auth_helper(ctx, "logout", NULL, NULL);
             request_redraw(comp);
             break;
@@ -11357,8 +12324,8 @@ static struct wlr_surface *surface_at(struct compositor *comp, double lx, double
     }
 
     struct wlr_surface *root = wlr_surface_get_root_surface(scene_surface->surface);
-    struct side_ctx *sides[] = {&comp->left, &comp->right};
-    for (int i = 0; i < 2; i++)
+    struct side_ctx *sides[SIDE_COUNT_MAX]; size_t n_sides = compositor_active_sides(comp, sides);
+    for (int i = 0; i < (int)n_sides; i++)
         if (sides[i]->activity && sides[i]->app_surface &&
                 wlr_surface_get_root_surface(sides[i]->app_surface) == root) return NULL;
     return scene_surface->surface;
@@ -11423,6 +12390,19 @@ static struct side_ctx *side_at_point(struct compositor *comp, int x, int y) {
             y >= comp->right.y && y < comp->right.y + comp->right.height) {
         return &comp->right;
     }
+    if (comp->quadplex && comp->layout == LAYOUT_QUAD) {
+        /* The four quadrants: a point outside every region (a stale position) goes to the nearest by halves. */
+        if (x >= comp->side3.x && x < comp->side3.x + comp->side3.width &&
+                y >= comp->side3.y && y < comp->side3.y + comp->side3.height) {
+            return &comp->side3;
+        }
+        if (x >= comp->side4.x && x < comp->side4.x + comp->side4.width &&
+                y >= comp->side4.y && y < comp->side4.y + comp->side4.height) {
+            return &comp->side4;
+        }
+        bool bottom = y >= comp->output_height / 2, right_half = x >= comp->output_width / 2;
+        return bottom ? (right_half ? &comp->side4 : &comp->side3) : (right_half ? &comp->right : &comp->left);
+    }
 
     if (comp->layout == LAYOUT_SPLIT_HORIZONTAL) {
         return y < comp->output_height / 2 ? &comp->left : &comp->right;
@@ -11460,6 +12440,10 @@ static void focus_app_surface_with_keyboard(struct compositor *comp,
         ctx = &comp->left;
     } else if (side_has_app_for_surface(&comp->right, surface)) {
         ctx = &comp->right;
+    } else if (comp->quadplex && side_has_app_for_surface(&comp->side3, surface)) {
+        ctx = &comp->side3;
+    } else if (comp->quadplex && side_has_app_for_surface(&comp->side4, surface)) {
+        ctx = &comp->side4;
     }
     if (!ctx || keyboard_blocked_for_app(comp, ctx, kb)) return;
 
@@ -11470,8 +12454,7 @@ static void focus_app_surface_with_keyboard(struct compositor *comp,
     }
 
     struct wlr_surface *root = wlr_surface_get_root_surface(surface);
-    struct wlr_surface *current_focus = (seat == comp->seat_primary) ?
-        comp->kbd_focus_surface_primary : comp->kbd_focus_surface_guest;
+    struct wlr_surface *current_focus = seat_kbd_focus_surface(comp, seat);
 
     if (current_focus == root) {
         return;
@@ -11499,8 +12482,7 @@ static void focus_known_side_surface(struct compositor *comp, struct side_ctx *c
     }
 
     struct wlr_surface *root = wlr_surface_get_root_surface(surface);
-    struct wlr_surface *current_focus = (seat == comp->seat_primary) ?
-        comp->kbd_focus_surface_primary : comp->kbd_focus_surface_guest;
+    struct wlr_surface *current_focus = seat_kbd_focus_surface(comp, seat);
 
     if (!root || current_focus == root) {
         return;
@@ -11533,6 +12515,10 @@ static void focus_app_surface(struct compositor *comp, struct wlr_surface *surfa
         ctx = &comp->left;
     } else if (side_has_app_for_surface(&comp->right, surface)) {
         ctx = &comp->right;
+    } else if (comp->quadplex && side_has_app_for_surface(&comp->side3, surface)) {
+        ctx = &comp->side3;
+    } else if (comp->quadplex && side_has_app_for_surface(&comp->side4, surface)) {
+        ctx = &comp->side4;
     }
     if (!ctx) return;
 
@@ -11564,6 +12550,8 @@ static struct side_ctx *side_for_seat(struct compositor *comp, struct wlr_seat *
     if (!comp || !seat) return NULL;
     if (seat == comp->seat_primary) return primary_side(comp);
     if (seat == comp->seat_guest) return guest_side(comp);
+    if (comp->quadplex && seat == comp->seat_side3) return &comp->side3;
+    if (comp->quadplex && seat == comp->seat_side4) return &comp->side4;
     return NULL;
 }
 
@@ -12029,8 +13017,8 @@ static struct side_ctx *pointer_press_side(struct compositor *comp, struct side_
     int slot = pointer_button_slot(button);
     if (slot < 0) return NULL;
     if (preferred && preferred->buttons_down[slot]) return preferred;
-    struct side_ctx *sides[] = {&comp->left, &comp->right};
-    for (size_t i = 0; i < 2; i++) {
+    struct side_ctx *sides[SIDE_COUNT_MAX]; size_t n_sides = compositor_active_sides(comp, sides);
+    for (size_t i = 0; i < n_sides; i++) {
         if (sides[i] != preferred && sides[i]->buttons_down[slot]) return sides[i];
     }
     return NULL;
@@ -12225,6 +13213,10 @@ static void pointer_constraints_sync(struct compositor *comp, struct wlr_seat *s
 static void pointer_constraints_release_all(struct compositor *comp) {
     pointer_constraint_deactivate(comp, &comp->left, "the layout changed");
     pointer_constraint_deactivate(comp, &comp->right, "the layout changed");
+    if (comp->quadplex) {
+        pointer_constraint_deactivate(comp, &comp->side3, "the layout changed");
+        pointer_constraint_deactivate(comp, &comp->side4, "the layout changed");
+    }
 }
 
 static void handle_new_pointer_constraint(struct wl_listener *listener, void *data) {
@@ -12260,6 +13252,16 @@ static void handle_guest_pointer_focus(struct wl_listener *listener, void *data)
     pointer_focus_changed(comp, data);
 }
 
+static void handle_side3_pointer_focus(struct wl_listener *listener, void *data) {
+    struct compositor *comp = wl_container_of(listener, comp, pointer_focus_extra[0]);
+    pointer_focus_changed(comp, data);
+}
+
+static void handle_side4_pointer_focus(struct wl_listener *listener, void *data) {
+    struct compositor *comp = wl_container_of(listener, comp, pointer_focus_extra[1]);
+    pointer_focus_changed(comp, data);
+}
+
 static void pointer_listeners_add(struct compositor *comp) {
     if (comp->pointer_constraints_v1) {
         comp->new_pointer_constraint.notify = handle_new_pointer_constraint;
@@ -12272,14 +13274,20 @@ static void pointer_listeners_add(struct compositor *comp) {
     comp->pointer_focus_guest.notify = handle_guest_pointer_focus;
     wl_signal_add(&comp->seat_guest->pointer_state.events.focus_change,
         &comp->pointer_focus_guest);
+    if (comp->quadplex) {
+        comp->pointer_focus_extra[0].notify = handle_side3_pointer_focus;
+        wl_signal_add(&comp->seat_side3->pointer_state.events.focus_change, &comp->pointer_focus_extra[0]);
+        comp->pointer_focus_extra[1].notify = handle_side4_pointer_focus;
+        wl_signal_add(&comp->seat_side4->pointer_state.events.focus_change, &comp->pointer_focus_extra[1]);
+    }
     comp->pointer_listeners_armed = true;
 }
 
 /* Before the display goes away, so that nothing here runs while the seats and the scene are
  * taken down. */
 static void pointer_listeners_remove(struct compositor *comp) {
-    struct side_ctx *sides[] = {&comp->left, &comp->right};
-    for (size_t i = 0; i < 2; i++) {
+    struct side_ctx *sides[SIDE_COUNT_MAX]; size_t n_sides = compositor_active_sides(comp, sides);
+    for (size_t i = 0; i < n_sides; i++) {
         eis_side_drop(sides[i], "shutting down");
         if (sides[i]->pointer_constraint) {
             wl_list_remove(&sides[i]->pointer_constraint_destroy.link);
@@ -12291,6 +13299,10 @@ static void pointer_listeners_remove(struct compositor *comp) {
     if (comp->pointer_constraints_v1) wl_list_remove(&comp->new_pointer_constraint.link);
     wl_list_remove(&comp->pointer_focus_primary.link);
     wl_list_remove(&comp->pointer_focus_guest.link);
+    if (comp->quadplex) {
+        wl_list_remove(&comp->pointer_focus_extra[0].link);
+        wl_list_remove(&comp->pointer_focus_extra[1].link);
+    }
 }
 
 /* A confinement keeps the cursor inside its surface and inside the region the client asked for. */
@@ -12418,8 +13430,8 @@ static void pointer_enter_side(struct compositor *comp, struct side_ctx *side, i
  * Main's application afresh. The constraints ended before the geometry changed. */
 static void pointer_rehome_after_layout(struct compositor *comp) {
     struct side_ctx *primary = primary_side(comp);
-    struct side_ctx *sides[] = {&comp->left, &comp->right};
-    for (size_t i = 0; i < 2; i++) {
+    struct side_ctx *sides[SIDE_COUNT_MAX]; size_t n_sides = compositor_active_sides(comp, sides);
+    for (size_t i = 0; i < n_sides; i++) {
         struct wlr_seat *seat = seat_for_side(comp, sides[i]->id);
         pointer_release_buttons(comp, sides[i]);
         sides[i]->pointer_leave_pending = false;
@@ -12634,7 +13646,7 @@ static void handle_keyboard_input_for_side(struct compositor *comp,
 
     if (ctx->id == SIDE_LEFT) {
         comp->right.focused = UIelem_NONE;
-    } else {
+    } else if (ctx->id == SIDE_RIGHT) {
         comp->left.focused = UIelem_NONE;
     }
 
@@ -12798,8 +13810,8 @@ static void setup_output(struct compositor *comp, struct wlr_output *output) {
     if (!comp->cursor_tree) {
         comp->cursor_tree = wlr_scene_tree_create(&comp->scene->tree);
         if (comp->cursor_tree) {
-            struct side_ctx *sides[] = {&comp->left, &comp->right};
-            for (size_t i = 0; i < 2; i++) {
+            struct side_ctx *sides[SIDE_COUNT_MAX]; size_t n_sides = compositor_active_sides(comp, sides);
+            for (size_t i = 0; i < n_sides; i++) {
                 sides[i]->cursor_tree = wlr_scene_tree_create(comp->cursor_tree);
                 if (!sides[i]->cursor_tree) continue;
                 sides[i]->cursor_rect = wlr_scene_rect_create(sides[i]->cursor_tree, 18, 18, (float *)CURSOR_COLOR);
@@ -12875,13 +13887,14 @@ static void setup_output(struct compositor *comp, struct wlr_output *output) {
     }
 
     /* Initialize session identity once. Reconnection only updates geometry. */
-    struct side_ctx *sides[] = { &comp->left, &comp->right };
-    for (int i = 0; i < 2; i++) {
+    struct side_ctx *sides[SIDE_COUNT_MAX];
+    int n_sides = (int)compositor_active_sides(comp, sides);
+    for (int i = 0; i < n_sides; i++) {
         struct side_ctx *side = sides[i];
         if (side->side_tree) continue;
         side->comp = comp;
-        side->id = i == 0 ? SIDE_LEFT : SIDE_RIGHT;
-        side->role = comp->primary_side_id == side->id ? SIDE_ROLE_PRIMARY : SIDE_ROLE_GUEST;
+        side->id = (enum side_id)i;
+        side->role = side_role_for_id(comp, side->id);
         side->side_tree = wlr_scene_tree_create(&comp->scene->tree);
         side->width = comp->output_width;
         side->height = comp->output_height;
@@ -12912,6 +13925,13 @@ static void setup_output(struct compositor *comp, struct wlr_output *output) {
         comp->left.wlr_output ? comp->left.wlr_output->name : "(none)",
         comp->right.width, comp->right.height,
         comp->right.wlr_output ? comp->right.wlr_output->name : "(none)");
+    if (comp->quadplex) {
+        wlr_log(WLR_INFO, "Logical outputs: SIDE3=%dx%d (wlr=%s) SIDE4=%dx%d (wlr=%s)",
+            comp->side3.width, comp->side3.height,
+            comp->side3.wlr_output ? comp->side3.wlr_output->name : "(none)",
+            comp->side4.width, comp->side4.height,
+            comp->side4.wlr_output ? comp->side4.wlr_output->name : "(none)");
+    }
 
     /* Listen for frame events so we only commit when the display is ready */
     comp->output_frame.notify = handle_output_frame;
@@ -12951,13 +13971,19 @@ static void handle_new_output(struct wl_listener *listener, void *data) {
         wlr_output_state_finish(&state);
 
         struct side_ctx *side = !comp->left.wlr_output ? &comp->left : &comp->right;
+        if (comp->quadplex && comp->left.wlr_output && comp->right.wlr_output) {
+            side = !comp->side3.wlr_output ? &comp->side3 : &comp->side4;
+        }
         if (side->wlr_output) {
             wlr_log(WLR_ERROR, "Unexpected extra logical output");
             return;
         }
         side->wlr_output = output;
-        wlr_output_set_name(output, side == &comp->left ? "dosplex-left" : "dosplex-right");
-        wlr_output_set_description(output, side == &comp->left ? "DosPlex main monitor" : "DosPlex guest monitor");
+        wlr_output_set_name(output, side == &comp->left ? "dosplex-left" : side == &comp->right ? "dosplex-right" :
+            side == &comp->side3 ? "dosplex-side3" : "dosplex-side4");
+        wlr_output_set_description(output, side == &comp->left ? "DosPlex main monitor" :
+            side == &comp->right ? "DosPlex guest monitor" :
+            side == &comp->side3 ? "DosPlex side 3 monitor" : "DosPlex side 4 monitor");
         /* Assign before publishing: the global filter needs the side identity. */
         wlr_output_layout_add(comp->output_layout, output, 0, 0);
         update_side_logical_dimensions(side, side->scale_mode);
@@ -13580,7 +14606,9 @@ static void handle_routed_touch_down(struct wl_listener *listener, void *data) {
     double x = 0, y = 0;
     map_touch_to_layout(comp, event->x, event->y, &x, &y);
     enum input_route_mode mode = current_route_mode_for_device(comp, input);
-    struct side_ctx *target = (mode == INPUT_ROUTE_FOLLOW || mode == INPUT_ROUTE_BOTH)
+    /* In QuadPlex a touchscreen follows the finger: the quadrant it lands in is the one it is for. */
+    struct side_ctx *target = comp->quadplex ? side_at_point(comp, (int)x, (int)y) :
+        (mode == INPUT_ROUTE_FOLLOW || mode == INPUT_ROUTE_BOTH)
         ? primary_side(comp) : resolve_input_target(comp, input);
     /* Touch follows its assigned account, never the last shared cursor position.
      * Ignore contacts outside that account's visible region; do not redirect
@@ -13633,8 +14661,9 @@ static void destroy_input_device_ctx(struct input_device_ctx *input) {
     /* Device removal must not discard another seat's keyboard focus. The seat that held the keyboard
      * falls back to its placeholder before wlroots would leave it with none. */
     if (input->comp && input->keyboard) {
-        struct wlr_seat *seats[] = {input->comp->seat_primary, input->comp->seat_guest};
-        for (size_t i = 0; i < 2; i++) {
+        struct wlr_seat *seats[SIDE_COUNT_MAX];
+        size_t n_seats = compositor_seats(input->comp, seats);
+        for (size_t i = 0; i < n_seats; i++) {
             if (seats[i] && wlr_seat_get_keyboard(seats[i]) == input->keyboard) {
                 wlr_seat_keyboard_notify_clear_focus(seats[i]);
                 set_kbd_focus_surface(input->comp, seats[i], NULL);
@@ -13769,7 +14798,7 @@ static bool inject_primary_key(struct compositor *comp, uint32_t keycode,
     target->focused = target->focused == UIelem_NONE ? UIelem_USERNAME : target->focused;
     if (target->id == SIDE_LEFT) {
         comp->right.focused = UIelem_NONE;
-    } else {
+    } else if (target->id == SIDE_RIGHT) {
         comp->left.focused = UIelem_NONE;
     }
 
@@ -14120,10 +15149,10 @@ static void handle_new_input(struct wl_listener *listener, void *data) {
 static int auth_timer_callback(void *data) {
     struct compositor *comp = data;
     if (!comp->config.allow_nested_sessions) return 0;
-    struct side_ctx *sides[] = {&comp->left, &comp->right};
+    struct side_ctx *sides[SIDE_COUNT_MAX]; size_t n_sides = compositor_active_sides(comp, sides);
     bool state_changed = false, monitor_changed = false;
 
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; i < (int)n_sides; i++) {
         struct side_ctx *ctx = sides[i];
         enum side_state old_state = ctx->state;
         bool old_recovery = ctx->recovery_required;
@@ -14221,7 +15250,7 @@ static void handle_backend_destroy(struct wl_listener *listener, void *data) {
         }
     }
     if (comp->remote_keyboard_initialized) {
-        for (size_t i = 0; i < 2; i++) {
+        for (size_t i = 0; i < SIDE_COUNT_MAX; i++) {
             wlr_keyboard_finish(&comp->remote_keyboards[i]);
             wlr_keyboard_finish(&comp->placeholder_keyboards[i]);
         }
@@ -14242,6 +15271,76 @@ static int handle_termination_signal(int signal_number, void *data) {
     struct compositor *comp = data;
     wl_display_terminate(comp->display);
     return 0;
+}
+
+/* Who may connect to the Wayland socket. The socket is reachable by any local account, so the compositor checks
+ * the account of every client: root, the compositor's own account (it starts the panel, Xwayland and the test
+ * clients), and the accounts of the sides that exist (two, or four in QuadPlex). Anything else is disconnected.
+ * DOSPLEX_TEST_REFUSE_OWN_UID=1 (only with --test-hooks) drops the compositor's own account from the list, so a
+ * test can show the refusal without a third account. */
+static bool client_uid_allowed(struct compositor *comp, uid_t uid) {
+    if (uid == 0) return true;
+    bool own_refused = comp->config.test_hooks && getenv("DOSPLEX_TEST_REFUSE_OWN_UID") &&
+        getenv("DOSPLEX_TEST_REFUSE_OWN_UID")[0] == '1';
+    if (uid == geteuid() && !own_refused) return true;
+    struct side_ctx *sides[SIDE_COUNT_MAX];
+    size_t count = compositor_active_sides(comp, sides);
+    for (size_t i = 0; i < count; i++) {
+        if (side_matches_uid(sides[i], uid)) return true;
+    }
+    return false;
+}
+
+/* Destroying a client from inside the client-created signal is not something we rely on (libwayland still uses the
+ * client after the signal returns), so the destroy waits for an idle turn of the event loop. A destroy listener
+ * clears the pending entry if the client goes away first. */
+struct pending_client_refusal {
+    struct wl_client *client;
+    struct wl_listener destroy;
+    struct wl_event_source *idle;
+};
+
+static void pending_client_refusal_free(struct pending_client_refusal *p) {
+    wl_list_remove(&p->destroy.link);
+    free(p);
+}
+
+static void pending_client_refusal_client_gone(struct wl_listener *listener, void *data) {
+    struct pending_client_refusal *p = wl_container_of(listener, p, destroy);
+    p->client = NULL;
+}
+
+static void pending_client_refusal_run(void *data) {
+    struct pending_client_refusal *p = data;
+    struct wl_client *client = p->client;
+    pending_client_refusal_free(p);
+    if (client) wl_client_destroy(client);
+}
+
+static void handle_client_created(struct wl_listener *listener, void *data) {
+    struct compositor *comp = wl_container_of(listener, comp, client_created);
+    struct wl_client *client = data;
+    uid_t uid = 0;
+    pid_t pid = 0;
+    wl_client_get_credentials(client, &pid, &uid, NULL);
+    if (client_uid_allowed(comp, uid)) return;
+
+    wlr_log(WLR_ERROR, "WARN: refusing Wayland client pid=%d uid=%u: it belongs to no player",
+        (int)pid, (unsigned)uid);
+    struct pending_client_refusal *p = calloc(1, sizeof(*p));
+    if (!p) {
+        wl_client_destroy(client);
+        return;
+    }
+    p->client = client;
+    p->destroy.notify = pending_client_refusal_client_gone;
+    wl_client_add_destroy_listener(client, &p->destroy);
+    struct wl_event_loop *loop = wl_display_get_event_loop(comp->display);
+    p->idle = wl_event_loop_add_idle(loop, pending_client_refusal_run, p);
+    if (!p->idle) {
+        pending_client_refusal_free(p);
+        wl_client_destroy(client);
+    }
 }
 
 static bool compositor_global_filter(const struct wl_client *client,
@@ -14265,7 +15364,9 @@ static bool compositor_global_filter(const struct wl_client *client,
         wl_client_get_credentials((struct wl_client *)client, NULL, &uid, NULL);
         struct wlr_seat *seat = wl_global_get_user_data(global);
         return (seat == comp->seat_primary && side_matches_uid(primary_side(comp), uid)) ||
-            (seat == comp->seat_guest && side_matches_uid(guest_side(comp), uid));
+            (seat == comp->seat_guest && side_matches_uid(guest_side(comp), uid)) ||
+            (comp->quadplex && seat == comp->seat_side3 && side_matches_uid(&comp->side3, uid)) ||
+            (comp->quadplex && seat == comp->seat_side4 && side_matches_uid(&comp->side4, uid));
     }
 
     if (strcmp(iface->name, "wl_output") != 0) {
@@ -14284,6 +15385,8 @@ static bool compositor_global_filter(const struct wl_client *client,
     /* Side matching logic */
     bool is_left_user = side_matches_uid(&comp->left, uid);
     bool is_right_user = side_matches_uid(&comp->right, uid);
+    bool is_side3_user = comp->quadplex && side_matches_uid(&comp->side3, uid);
+    bool is_side4_user = comp->quadplex && side_matches_uid(&comp->side4, uid);
 
     if (output == comp->left.wlr_output) {
         return is_left_user;
@@ -14291,10 +15394,16 @@ static bool compositor_global_filter(const struct wl_client *client,
     if (output == comp->right.wlr_output) {
         return is_right_user;
     }
+    if (comp->quadplex && output == comp->side3.wlr_output) {
+        return is_side3_user;
+    }
+    if (comp->quadplex && output == comp->side4.wlr_output) {
+        return is_side4_user;
+    }
 
     /* Physical output: hide from side users to enforce isolation */
     if (output == comp->output) {
-        if (is_left_user || is_right_user) {
+        if (is_left_user || is_right_user || is_side3_user || is_side4_user) {
             return false;
         }
         return true;
@@ -14345,7 +15454,6 @@ int main(int argc, char *argv[]) {
     comp->primary_input_client_fd = -1;
     comp->hud_ipc_server_fd = -1;
     comp->control_server_fd = -1;
-    comp->hud_target_side = SIDE_LEFT;
     comp->saved_backlight_brightness = -1;
     comp->max_backlight_brightness = -1;
     comp->dim_backlight_brightness = 0;
@@ -14415,6 +15523,20 @@ int main(int argc, char *argv[]) {
     } else if (layout_env && strcmp(layout_env, "single") == 0) {
         comp->layout = LAYOUT_SINGLE;
     }
+    comp->quadplex = config.quadplex;
+    if (comp->quadplex) {
+        /* QuadPlex: Main top left, Guest top right, and the one layout is quad. */
+        comp->primary_side_id = SIDE_LEFT;
+        comp->guest_side_id = SIDE_RIGHT;
+        comp->guest_physical_side = SIDE_RIGHT;
+        comp->layout = LAYOUT_QUAD;
+        comp->side3.id = SIDE_SIDE3;
+        comp->side4.id = SIDE_SIDE4;
+        comp->side3.role = SIDE_ROLE_PLAYER3;
+        comp->side4.role = SIDE_ROLE_PLAYER4;
+        wlr_log(WLR_INFO, "QuadPlex: four sides (left, right, side3 = %s, side4 = %s), layout quad",
+            side_account_name(&comp->side3), side_account_name(&comp->side4));
+    }
     const char *prelogin_env = getenv("DOSPLEX_GUEST_PRELOGIN");
     comp->guest_prelogin = prelogin_env && strcmp(prelogin_env, "1") == 0;
     comp->output_scale_mode = OUTPUT_SCALE_FIT;
@@ -14432,6 +15554,8 @@ int main(int argc, char *argv[]) {
         return 1;
     }
     wl_display_set_global_filter(comp->display, compositor_global_filter, comp);
+    comp->client_created.notify = handle_client_created;
+    wl_display_add_client_created_listener(comp->display, &comp->client_created);
 
     init_hud_ipc(comp);
     perf_init(comp);
@@ -14506,6 +15630,10 @@ int main(int argc, char *argv[]) {
          * These will be detected by handle_new_output and assigned to sides. */
         wlr_headless_add_output(comp->logical_backend, 640, 800);
         wlr_headless_add_output(comp->logical_backend, 640, 800);
+        if (comp->quadplex) {
+            wlr_headless_add_output(comp->logical_backend, 640, 800);
+            wlr_headless_add_output(comp->logical_backend, 640, 800);
+        }
     }
 
     if (!comp->backend) {
@@ -14572,6 +15700,14 @@ int main(int argc, char *argv[]) {
     /* Wayland protocols — clients need these to create surfaces and windows */
     comp->seat_primary = wlr_seat_create(comp->display, "seat0");
     comp->seat_guest = wlr_seat_create(comp->display, "seat1");
+    if (comp->quadplex) {
+        comp->seat_side3 = wlr_seat_create(comp->display, "seat2");
+        comp->seat_side4 = wlr_seat_create(comp->display, "seat3");
+        if (!comp->seat_side3 || !comp->seat_side4) {
+            wlr_log(WLR_ERROR, "Failed to create the QuadPlex seats");
+            return 1;
+        }
+    }
     if (!comp->seat_primary || !comp->seat_guest) {
         wlr_log(WLR_ERROR, "Failed to create seat");
         return 1;
@@ -14585,6 +15721,14 @@ int main(int argc, char *argv[]) {
     }
     seat_ensure_keyboard(comp, comp->seat_primary);
     seat_ensure_keyboard(comp, comp->seat_guest);
+    if (comp->quadplex) {
+        wlr_seat_set_capabilities(comp->seat_side3,
+            WL_SEAT_CAPABILITY_POINTER | WL_SEAT_CAPABILITY_KEYBOARD | WL_SEAT_CAPABILITY_TOUCH);
+        wlr_seat_set_capabilities(comp->seat_side4,
+            WL_SEAT_CAPABILITY_POINTER | WL_SEAT_CAPABILITY_KEYBOARD | WL_SEAT_CAPABILITY_TOUCH);
+        seat_ensure_keyboard(comp, comp->seat_side3);
+        seat_ensure_keyboard(comp, comp->seat_side4);
+    }
 
     wlr_xdg_activation_v1_create(comp->display);
     wlr_log(WLR_INFO, "xdg-activation-v1 support enabled");
@@ -14702,7 +15846,8 @@ int main(int argc, char *argv[]) {
              (runtime_dir && runtime_dir[0]) ? runtime_dir : "/run/dosplex",
              SOCKET_NAME);
 
-    /* Create the Unix socket, bind it, chmod to 0777, hand to wlroots */
+    /* Create the Unix socket, bind it, chmod to 0777, hand to wlroots. The mode stays open; handle_client_created
+     * refuses accounts that belong to neither player. */
     int sock_fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (sock_fd < 0) {
         wlr_log(WLR_ERROR, "Failed to create socket: %s", strerror(errno));
@@ -14739,7 +15884,7 @@ int main(int argc, char *argv[]) {
     /* wl_display_add_socket_fd takes ownership of sock_fd — do not close it */
 
     setenv("WAYLAND_DISPLAY", SOCKET_NAME, 1);
-    wlr_log(WLR_INFO, "Wayland socket: %s (world-accessible)", socket_path);
+    wlr_log(WLR_INFO, "Wayland socket: %s (any account can connect; clients of other accounts are refused)", socket_path);
 
     char primary_input_socket_path[256];
     snprintf(primary_input_socket_path, sizeof(primary_input_socket_path),
@@ -14792,6 +15937,7 @@ int main(int argc, char *argv[]) {
     /* Auth polling timer every 500ms */
     struct wl_event_loop *loop = wl_display_get_event_loop(comp->display);
     comp->auth_poll_timer = wl_event_loop_add_timer(loop, auth_timer_callback, comp);
+    comp->menu_busy_timer = wl_event_loop_add_timer(loop, menu_busy_tick, comp);
     if (comp->auth_poll_timer) {
         wl_event_source_timer_update(comp->auth_poll_timer, 500);
     }
@@ -14801,7 +15947,9 @@ int main(int argc, char *argv[]) {
 
     struct wl_event_source *term_signal = wl_event_loop_add_signal(loop, SIGTERM, handle_termination_signal, comp);
     struct wl_event_source *int_signal = wl_event_loop_add_signal(loop, SIGINT, handle_termination_signal, comp);
+    power_button_start(comp);
     wl_display_run(comp->display);
+    power_button_stop(comp);
     if (term_signal) wl_event_source_remove(term_signal);
     if (int_signal) wl_event_source_remove(int_signal);
 
@@ -14810,6 +15958,10 @@ int main(int argc, char *argv[]) {
     finish_device_move(comp, false);
     destroy_auth(&comp->left);
     destroy_auth(&comp->right);
+    if (comp->quadplex) {
+        destroy_auth(&comp->side3);
+        destroy_auth(&comp->side4);
+    }
 
     /* Cleanup DRM session if used. The DRM backend owns the device and closes it when the session is
      * destroyed; closing it here as well was a double close (a crash on every stop, CMP-003). */

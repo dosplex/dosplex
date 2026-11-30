@@ -597,11 +597,41 @@ def change_library(entry, library, add):
     return as_user(entry, lambda: change_lists(root, library, add, vdf))
 
 
-def resolve_library(layout, name, entry=None):
+def owned_by(info, uid):
+    """Whether the file or folder described by info (an fstat result) belongs to the account with this uid. Tests
+    replace this function."""
+    return info.st_uid == uid
+
+
+def owned_library(path, uid):
+    """Whether path names a library the account owns: a real folder of the account with a real steamapps folder of
+    the account in it. The path may go through links (~/.steam/root); the folder it finally names is judged, through
+    a descriptor, and steamapps is opened below that descriptor without following a link."""
+    try:
+        top = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    except OSError:
+        return False
+    try:
+        if not owned_by(os.fstat(top), uid):
+            return False
+        inner = os.open('steamapps', DIR_FLAGS, dir_fd=top)
+        try:
+            return owned_by(os.fstat(inner), uid)
+        finally:
+            os.close(inner)
+    except OSError:
+        return False
+    finally:
+        os.close(top)
+
+
+def resolve_library(layout, name, entry=None, skipped=None):
     """(visible, real) of the account's own Steam library on this store's disk, or None.
 
-    The first library of the account's list that is on the store's filesystem; none of DosPlex's earlier library
-    folders counts. A disk where the list has none gives the library DosPlex made there (provisioned), if it exists.
+    The first library of the account's list that is on the store's filesystem and that the account owns (the folder
+    and its steamapps folder both belong to its uid); none of DosPlex's earlier library folders counts. A disk where
+    the list has none gives the library DosPlex made there (provisioned), if it exists. A listed folder that is
+    skipped because another account owns it is named, for a person, in the list skipped.
     """
     entry = entry or account(name)
     vdf = depot_module()
@@ -618,8 +648,12 @@ def resolve_library(layout, name, entry=None):
                 continue
         except OSError:
             continue
+        if not owned_library(path, entry.pw_uid):
+            if skipped is not None:
+                skipped.append(f'{path} is on {name}\'s library list but belongs to another account; it is not used')
+            continue
         return path, (given[1] if given is not None and path == given[0] else path)
-    if given is not None and given[1].is_dir():
+    if given is not None and given[1].is_dir() and owned_library(given[1], entry.pw_uid):
         return given[0], given[1]
     return None
 
@@ -629,12 +663,16 @@ def resolve_libraries(layout, users):
     for name in users:
         if name in layout.libraries:
             continue
+        skipped = []
         try:
-            found = resolve_library(layout, name)
+            found = resolve_library(layout, name, skipped=skipped)
         except (StoreError, OSError):
             found = None
         if found is not None:
             layout.libraries[name] = found
+        else:
+            for line in skipped:
+                print(f'dosplex-game-store: {line}', file=sys.stderr)
 
 
 def provision(layout, name, entry, *, runner=subprocess.run, mountinfo='/proc/self/mountinfo', proc=Path('/proc')):
@@ -668,11 +706,13 @@ def provision(layout, name, entry, *, runner=subprocess.run, mountinfo='/proc/se
 def resolve_side(layout, name, entry, *, provisioning=False, runner=subprocess.run, mountinfo='/proc/self/mountinfo',
                  proc=Path('/proc'), done=None):
     """The account's side with its real library found; with provisioning a disk store gives an account its own."""
-    found = layout.libraries.get(name) or resolve_library(layout, name, entry)
+    skipped = []
+    found = layout.libraries.get(name) or resolve_library(layout, name, entry, skipped)
     given = layout.provisioned(name)
     if found is None and provisioning and given is not None:
         steps = provision(layout, name, entry, runner=runner, mountinfo=mountinfo, proc=proc)
-        found = resolve_library(layout, name, entry)
+        skipped.clear()
+        found = resolve_library(layout, name, entry, skipped)
     elif found is not None and provisioning and given is not None and found[0] == given[0]:
         # The library DosPlex made: its bind is gone after a reboot, and the list may have lost the entry.
         steps = provision(layout, name, entry, runner=runner, mountinfo=mountinfo, proc=proc)
@@ -681,8 +721,9 @@ def resolve_side(layout, name, entry, *, provisioning=False, runner=subprocess.r
     if done is not None:
         done.extend(steps)
     if found is None:
-        raise StoreError(f'{name} has no Steam library on this disk' if layout.primary is not None
-                         else f'{name} has no Steam folder yet (Steam makes it when it first starts)')
+        reason = (f'{name} has no Steam library on this disk' if layout.primary is not None
+                  else f'{name} has no Steam folder yet (Steam makes it when it first starts)')
+        raise StoreError('; '.join([reason] + skipped))
     layout.libraries[name] = found
     return layout.side(name)
 

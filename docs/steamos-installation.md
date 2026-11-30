@@ -20,7 +20,7 @@ for compatibility reports. Read the [known limitations](limitations.md) first.
 - No controller is needed to start. DosPlex starts with Main alone on the screen
   and a keyboard, a mouse or a generic gamepad works. Steam Controllers are
   optional; they are the controllers the alpha was tested with, each on its
-  USB wireless receiver (28de:1304 or 28de:1305). Other combinations are not
+  USB wireless receiver (28de:1304 or 28de:1305), or over Bluetooth. Other combinations are not
   supported yet. A controller does not have to be awake when you start.
 - Main's Steam account on the normal `deck` user. Guest gets a separate local
   account and signs in through Steam itself; Guest may stay signed out while you
@@ -35,6 +35,34 @@ for compatibility reports. Read the [known limitations](limitations.md) first.
   receiver that is plugged in.
 
 ## Install
+
+### With the visual installer
+
+You install DosPlex with a window and no terminal.
+
+1. On the release page, download three files into one folder: `dosplex-VERSION.tar.gz`, its signature
+   `dosplex-VERSION.manifest.json.minisig`, and `install-dosplex.desktop`.
+2. Switch to Desktop mode (Steam button, Power, Switch to Desktop). Do this from SteamOS itself, with DosPlex
+   turned off. The desktop that DosPlex opens for the main player while it runs cannot install anything, and the
+   window tells you so. In the main player's account it also offers "Turn DosPlex off and continue": DosPlex turns
+   off, SteamOS switches to Desktop mode and the installer opens again there by itself, for an hour. A DosPlex that
+   cannot do this yet shows the two steps to do by hand.
+3. Open the folder and double-click `install-dosplex.desktop`. KDE says "This will start the program: Install
+   DosPlex". Choose "Continue".
+4. The window welcomes you and says what to expect from an alpha. Tick the box to go on.
+5. If the device has no password yet, the window asks you to set one. SteamOS then asks for the password once, in
+   its own dialog.
+6. The window checks your device and the release. It shows what it found and installs nothing yet.
+7. It asks you for three things, and only when they apply. Whether to turn on the shared game library, which is
+   on for a first install. Whether DosPlex starts at every boot, which is off. And, when your SteamOS, Gamescope or
+   Steam client version is not in the tested set, whether to go on anyway. Then you choose **Install**.
+8. The window shows the progress and, at the end, what to do next. When the start service is there, a
+   **Start DosPlex** button next to **Close** switches the device to Gaming mode with DosPlex running.
+
+The terminal way below does the same work. After an install, **DosPlex Setup** is in the application menu in
+Desktop mode. Open it to uninstall: it gives the shared games back, asks which accounts to keep and removes DosPlex.
+
+### In a terminal
 
 1. Switch to Desktop mode (Steam button, Power, Switch to Desktop) and open a
    terminal.
@@ -104,7 +132,9 @@ not starting is the default. A line before those says how to
 Starting also lists every other controller slot of the receivers that you gave
 in Devices, awake or not, up to eight slots in all. Without a slot it lists
 every slot of every receiver that is plugged in, and without a receiver it
-starts with the keyboard, mouse and generic gamepads only.
+starts with the keyboard, mouse and generic gamepads only. A receiver that you plug in while DosPlex runs is
+enrolled by itself, and its controllers get rows when they wake. A Steam Controller connected over Bluetooth goes
+to its player's Steam like a gamepad.
 The first controller is Main's. While two players share the screen and the second player has no controller, the next controller that wakes goes to the second player by itself. On a Steam Deck the built-in controls are Main's, so the first other controller is the second player's. You can change who has which controller at any time in the menu, under Devices, and DosPlex remembers what you chose. See
 [Choose your controls](user-guide.md#choose-your-controls).
 
@@ -183,6 +213,8 @@ To type less, add `alias dosplex='/opt/dosplex/bin/dosplex'` and
   `--guest-hid` if a receiver moved. `--layout single` starts with Main alone on
   the full screen, `--layout horizontal` with one player above the other
   (Top / bottom in the menu); `vertical`, the default, is Side by side.
+- `dosplex start --quadplex` is the experimental start with four players; see
+  [Experimental](manual/17-experimental.md#four-players-on-one-screen-quadplex).
 - `dosplex autostart on|off|status` turns [starting at boot](#start-at-boot)
   on and off.
 - `dosplex entry on|off|status` writes or removes the
@@ -193,7 +225,9 @@ To type less, add `alias dosplex='/opt/dosplex/bin/dosplex'` and
 
 You do not need a terminal to start DosPlex. An install leaves an application
 called **DosPlex** in the main user's account, with the DosPlex icon, and the same
-launcher on the desktop (`~/Desktop/DosPlex.desktop`, when that folder exists). While Steam is running in the
+launcher on the desktop (`~/Desktop/DosPlex.desktop`, when that folder exists). When SteamOS has its own
+Return to Gaming Mode shortcut (`/etc/skel/Desktop/Return.desktop`), it also leaves a **Return to Gaming Mode** entry
+in the application menu that launches that shortcut; `entry off` and an uninstall remove it. While Steam is running in the
 main user's session, asks Steam to add it to the library. It says "DosPlex is in
 Steam's library" when that worked. If it says it could not (Steam was not
 running, there is no `steamos-add-to-steam` on the system, or DosPlex itself was
@@ -349,13 +383,15 @@ sudo /opt/dosplex/bin/dosplex.previous rollback
 `dosplex update` can offer the same release again later; rolling back does not
 mark it as bad.
 
-## Shared game library (experimental)
+## Shared game library
 
 By default Main and Guest each keep their own Steam library, so a game that both
 want is downloaded twice. The shared game library keeps one copy of a game in a
 store that both accounts read. Once it is on you do nothing more: a game either
-account installs shows up installed for the other one too. It is experimental: you
-turn it on yourself.
+account installs shows up installed for the other one too. A new install turns it
+on. An install over an install keeps it as it was. To leave it off, install with `--no-library`, untick it in
+the installer window, or run `dosplex library off` later; see
+[The shared game library](manual/18-the-shared-game-library.md#opt-out).
 
 There is one drive in Steam for each disk, as on a stock SteamOS. The shared
 games are shown inside each account's own library on that disk: Steam's Storage
@@ -363,15 +399,15 @@ page lists the SteamOS drive and the SD card, with nothing extra. Everything an
 account writes (its own installs and updates, saves inside a game folder,
 Proton prefixes) goes to its own library, where it is on a stock SteamOS.
 
-The shared game library is experimental in this release and is off after an install. It
-moves installed games into one store that both accounts play from. To turn it on, say
-that you know it is experimental:
+The shared game library moves installed games into one store that both accounts play
+from. A new install turns it on; to install without it, add `--no-library` to the
+install command. To turn it on later:
 
 ```bash
-sudo /opt/dosplex/bin/dosplex library on --experimental
+sudo /opt/dosplex/bin/dosplex library on
 ```
 
-Without `--experimental` the command refuses and changes nothing.
+(`--experimental` is still accepted and does nothing.)
 
 This needs an installed DosPlex whose release ships the store tool. It makes the
 store (by default in `/home/dosplex-library`, or where `--root PATH` says),
@@ -539,8 +575,14 @@ the `conflicts` folder of the store (see below).
 moment keeps the library in "leaving" until it is back, or until you `forget`
 it.
 
-While the library is on, `dosplex uninstall` refuses: turn it off, restart the
-machine, then uninstall, so that no game is left in the store. `dosplex update`
+`dosplex uninstall` works while the library is on, in one step. It asks, and
+`--give-games-back` answers in advance. It closes the DosPlex session and Steam
+for a moment, gives every shared game back, checks that all of them arrived,
+and only then removes DosPlex. It stops with nothing removed when a listed disk
+is not connected (connect it and run uninstall again), when a game is open in
+Steam, or when a game cannot be given back. DosPlex then stays installed and
+`library status` shows why. Use `library off` to turn the library off without
+uninstalling. `dosplex update`
 and `dosplex rollback` refuse to move to a release that has no store tool,
 because the boot unit would find nothing to run; turn the library off and
 restart first.
@@ -617,6 +659,14 @@ Until it is finished the shared games are not shown for that account, and
 - `start` fails cleanly: it returns the device to stock Steam and says why. Switch
   the TV on and close any running game first. A controller that is asleep never
   stops a start.
+- If `preflight` or the install says a home folder is open to other accounts, is
+  not owned by its account, or is a link, DosPlex has changed nothing. Look at
+  the folders with `stat -c '%A %U:%G %n' /home/deck /home/guest`. A default
+  SteamOS shows `drwx------ deck:deck /home/deck`. Close an open folder with
+  `sudo chmod 700 /home/deck`. Files inside a home folder are readable by
+  everyone who can enter it, Steam's sign-in files included, so the folder's own
+  lock is what keeps the players' accounts apart. Before, this only showed after
+  the switch to Gaming mode, as `side home must be private and owned by its user`.
 
 ## Upgrading from DuplOS
 
@@ -672,11 +722,17 @@ sudo /opt/dosplex/bin/dosplex uninstall
 This stops DosPlex, removes the unit that starts it at boot if you turned that
 on, undoes the install from the journal and removes `/opt/dosplex`. Guest's account and files are kept, because they hold Guest's
 Steam library and saves; group memberships that `--adopt-guest-strip-groups`
-removed are put back. To remove them as well, run
-`sudo /opt/dosplex/bin/dosplex uninstall --remove-guest`. It prints Guest's home
-path and asks you to type it; nothing is deleted otherwise. After a plain uninstall
+removed are put back. In a terminal, uninstall first asks which of the accounts
+DosPlex made (Guest and the extra QuadPlex accounts) to remove: keep them all
+(Enter), remove the extra ones and keep Guest, remove them all, or choose for each
+account. Without a terminal everything is kept. To answer in advance, run
+`sudo /opt/dosplex/bin/dosplex uninstall --remove-guest` (Guest and the extra
+accounts) or `--remove-extra-accounts` (only the extra ones; Guest stays). Each
+removal prints the account's home path and asks you to type it; nothing is deleted
+otherwise. DosPlex remembers the accounts it made after an uninstall that kept
+them, so a later install still counts them as its own. After a plain uninstall
 the installed program is gone: the `dosplex` program of the release archive does
-it, `sudo ./dosplex-VERSION/dosplex uninstall --remove-guest`. DosPlex never removes
+it, `sudo ./dosplex-VERSION/dosplex uninstall --remove-guest`. It asks the same question without a flag. DosPlex never removes
 a guest account that was already on the device, and never touches Main's files.
 
 With `--remove-guest`, Guest is removed before the program is. The uninstall waits up to 20 seconds
@@ -716,6 +772,7 @@ changed. `--allow-untested` goes on at your own risk. The result is recorded and
 shown by `dosplex status`, and `start` asks again if the versions change later.
 The one exception is the Steam client at a start from Steam's library or at boot, which Steam's own update of
 itself does not stop ([Start from the Steam library](#start-from-the-steam-library)).
-This release carries the Steam Controller wireless receivers 28de:1304 and 28de:1305 the same way. It is not
+This release carries the Steam Controller wireless receivers 28de:1304 and 28de:1305 the same way, and a Steam Controller
+over Bluetooth like a gamepad. It is not
 tested on other controllers, other receivers or other operating systems. The older Steam Controller dongle
 (28de:1142) is not supported.

@@ -26,7 +26,7 @@ if [[ $# != 1 ]]; then
 fi
 side="${DOSPLEX_SIDE:-}"
 case "$side" in
-    left|right) ;;
+    left|right|side3|side4) ;;
     *) echo "DosPlex side identity is missing or invalid" >&2; exit 1 ;;
 esac
 

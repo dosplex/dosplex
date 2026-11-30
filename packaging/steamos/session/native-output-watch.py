@@ -18,6 +18,10 @@ UDEV_GROUP=2  # events after systemd-udevd applied its rules (group 1 is the raw
 UDEV_MAGIC=0xfeedcafe
 
 
+# The sides that can own a controller (native-ownership.SIDES); side3 and side4 exist only in QuadPlex (experimental).
+SIDES=('left','right','side3','side4')
+
+
 def open_uevent_socket():
     """A non-blocking netlink socket on the udev multicast group, or None (printed once) when it cannot be opened."""
     try:
@@ -101,7 +105,7 @@ def main(root):
     if tx.get('keep_session') is not True: raise RuntimeError('requires retained development session')
     owners=tx.get('steam_input_owners')
     sides=list(owners) if isinstance(owners,dict) else [tx['native_deck_plan']['side']]
-    if not sides or any(side not in ('left','right') for side in sides):
+    if not sides or any(side not in SIDES for side in sides):
         raise RuntimeError('invalid Steam Input sides')
     previous={}; consumer_errors={}; served={}
     while root.exists():

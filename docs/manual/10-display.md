@@ -18,7 +18,7 @@ In Steam's Quick Access Menu choose **Performance** and pick a level from 0 to 4
 
 **FPS counter on this side** is **Off**, **FPS** or **FPS + frame time**.
 
-- It takes effect at once, needs no **Apply**, and is off by default. Each side has its own.
+- It takes effect at once, needs no **Apply**, and is off by default. Each side has its own. DosPlex remembers each side's choice and shows the counter again at the next start.
 - It sits in the top-left corner of your side.
 - **FPS** is the frames delivered in the last second.
 - **FPS + frame time** adds the average and the 99th-percentile frame time. A 99th percentile far above the average means stutter.

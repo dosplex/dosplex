@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# dosplex-test: tier=integration timeout=300
+# dosplex-test: tier=integration timeout=600
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2026 RoyÅke (Roy-Åke Martinsson)
 """Hermetic tests of the `dosplex` command (T-416): install, start, stop, status, repair and uninstall.
@@ -257,8 +257,11 @@ def cmd_steamosctl():
         data['mode'] = 'gaming'
         set_processes('gaming')
     elif verb == 'switch-to-desktop-mode':
+        if os.environ.get('FAKE_DESKTOP_SWITCH_FAIL'):
+            print('the session manager did not answer', file=sys.stderr)
+            return 1
         data['mode'] = 'desktop'
-        data['desktop_requested'] = ARGS[1]
+        data['desktop_requested'] = ARGS[1] if len(ARGS) > 1 else None
         set_processes('desktop')
     save('steamos.json', data)
     return 0
@@ -275,8 +278,23 @@ def cmd_steamos_add_to_steam():
     if (STATE / 'add-hang').exists():
         time.sleep(60)
     if not (STATE / 'add-nothing').exists():
-        folder = TREE / 'home/deck/.local/share/Steam/userdata/4242/config'
+        # Steam writes into the folder of the account in use: the one loginusers.vdf marks, else the one whose
+        # localconfig.vdf changed last, else (a first sign-in) a new one.
+        steam = TREE / 'home/deck/.local/share/Steam'
+        number = None
+        try:
+            import re
+            for found in re.finditer(r'"(\d{17})"\s*\{([^{}]*)\}', (steam / 'config/loginusers.vdf').read_text()):
+                if re.search(r'"mostrecent"\s+"1"', found.group(2), re.I):
+                    number = str(int(found.group(1)) - 76561197960265728)
+        except OSError:
+            pass
+        if number is None:
+            changed = sorted((c.stat().st_mtime, c.parent.parent.name) for c in steam.glob('userdata/*/config/localconfig.vdf'))
+            number = changed[-1][1] if changed else '4242'
+        folder = steam / 'userdata' / number / 'config'
         folder.mkdir(parents=True, exist_ok=True)
+        (folder / 'localconfig.vdf').touch()
         (folder / 'shortcuts.vdf').write_bytes(b'\x00shortcuts\x00\x00' + b'0\x00\x01AppName\x00Dosplex\x00'
                                                b'\x01Exe\x00/usr/bin/python3 /opt/dosplex/current/libexec/'
                                                b'dosplex-start-client.py\x00\x08\x08')
@@ -384,7 +402,9 @@ canned = STATE / ('store-' + verb + '.json')
 out = canned.read_text() if canned.exists() else '{}'
 if verb == 'on':
     root.mkdir(parents=True, exist_ok=True)
-    (root / 'config.json').write_text('{}')
+    (root / 'config.json').write_text('{"mode": "on"}')
+elif verb == 'off' and (root / 'config.json').exists():
+    (root / 'config.json').write_text('{"mode": "leaving"}')
 elif verb == 'slot' and json.loads(out).get('left'):
     shutil.rmtree(root)
 elif verb == 'share':
@@ -428,10 +448,11 @@ def present_window(user, previous):
 
 
 def start(bundle, manifest, seconds, main_user, guest_user, device_view=False, native_deck=None,
-          native_relay=False, native_test=False, keep_session=False, layout='vertical', test_hooks=False):
+          native_relay=False, native_test=False, keep_session=False, layout='vertical', test_hooks=False,
+          quad_users=None):
     log(event='trial.start', bundle=str(bundle), manifest=manifest, seconds=seconds, main_user=main_user,
         guest_user=guest_user, device_view=device_view, keep_session=keep_session, native_deck=native_deck,
-        native_relay=native_relay, layout=layout, test_hooks=test_hooks)
+        native_relay=native_relay, layout=layout, test_hooks=test_hooks, quad_users=quad_users)
     failure = os.environ.get('FAKE_TRIAL_FAIL')
     if failure == 'before-root':
         raise RuntimeError('fake trial failed before it created anything')
@@ -453,7 +474,12 @@ def start(bundle, manifest, seconds, main_user, guest_user, device_view=False, n
     (root / 'transaction.json').write_text(json.dumps(transaction))
     (root / 'root-session-trial.py').write_bytes(Path(__file__).read_bytes())
     os.chmod(root / 'root-session-trial.py', 0o644)
-    for side, owner in (('left', main_user), ('right', guest_user)):
+    sides = [('left', main_user), ('right', guest_user)]
+    if quad_users:
+        transaction['quad_users'] = list(quad_users)
+        (root / 'transaction.json').write_text(json.dumps(transaction))
+        sides += [('side3', quad_users[0]), ('side4', quad_users[1])]
+    for side, owner in sides:
         (root / 'sides' / side).mkdir(parents=True)
         (root / 'sides' / side / 'session.json').write_text(json.dumps(
             {'side': side, 'owner': owner, 'lifecycle': 'running', 'restart_count': 0 if side == 'left' else 1}))
@@ -481,9 +507,31 @@ def recover(root):
     (STATE / 'steamos.json').write_text(json.dumps(steam))
 
 
+def library_leave():
+    # `library-leave --main-user U --store PLACE --store-tool TOOL`: the answer a test put in FAKE_STATE/leave.json, or
+    # an argparse usage error (status 2) like a release that has no such command. A slot that left takes the store away.
+    log(event='library-leave', argv=sys.argv[2:])
+    if (STATE / 'leave-unknown').exists():
+        print('usage: root-session-trial.py [-h] {start,recover,watch,ended} ...', file=sys.stderr)
+        sys.exit(2)
+    answer = json.loads((STATE / 'leave.json').read_text()) if (STATE / 'leave.json').exists() else \
+        {'slot': {'left': True}, 'steam': 'restarted', 'error': None}
+    config = Path(sys.argv[sys.argv.index('--store') + 1]) / 'config.json'
+    if answer.get('slot') is not None and config.exists():      # the helper marks the store when it gets to the slot
+        config.write_text('{"mode": "leaving"}')
+    if (answer.get('slot') or {}).get('left'):
+        shutil.rmtree(sys.argv[sys.argv.index('--store') + 1], ignore_errors=True)
+    print(json.dumps(answer))
+    if answer.get('slot') is None:
+        print(answer.get('error') or 'did not run', file=sys.stderr)
+        sys.exit(1)
+
+
 if __name__ == '__main__':
     if sys.argv[1:2] == ['recover'] and sys.argv[2] == '--root':
         recover(sys.argv[3])
+    elif sys.argv[1:2] == ['library-leave']:
+        library_leave()
 '''
 
 FAKE_EXTERNAL = r'''
@@ -603,6 +651,7 @@ class World:
         for directory in ('etc/systemd/system', 'var/lib', 'var/tmp', 'opt', 'run', 'home/deck/.config/gamescope',
                           'sys/class/drm/card0-HDMI-A-1', 'sys/class/hidraw', 'dev', 'proc/100', 'usr/bin', 'usr/lib'):
             (t / directory).mkdir(parents=True, exist_ok=True)
+        (t / 'home/deck').chmod(0o700)          # as SteamOS makes it; preflight refuses an open one
         self.write('home/deck/.config/gamescope/modes.cfg', 'LG Electronics LG TV:1920x1080@60 0\n')
         package = 'home/deck/.local/share/Steam/package'
         self.write(package + '/beta', 'steamdeck_stable\n')
@@ -1289,6 +1338,7 @@ class GuestAccount(Base):
         world = self.world()
         self.assertOk(world.install(world.bundle(), '--no-start'))
         world.write('home/deck/.local/share/Steam/userdata/4242/config/shortcuts.vdf', 'x dosplex-start-client.py')
+        world.write('home/deck/.local/share/Steam/userdata/4242/config/localconfig.vdf', '')
         (world.tree / 'home/dosplex-library').mkdir()
         world.write('home/deck/.local/share/dosplex/native-external-resolution', '1\n')
         result = world.run('uninstall')
@@ -1545,6 +1595,66 @@ class VersionGate(Base):
         self.assertOk(refused.run('preflight', bundle.path, '--manifest', bundle.sha256, '--allow-untested'))
         # Without a bundle and with nothing installed there is no tested set to compare with, and it says so.
         self.assertIn('no manifest', listing.out)
+
+    def main_check(self, world, *args):
+        info = json.loads(world.run('preflight', '--json', *args).out)
+        return {c['name']: c for c in info['checks']}
+
+    def test_preflight_refuses_a_main_home_open_to_other_accounts(self):
+        world = self.world()
+        (world.tree / 'home/deck').chmod(0o755)
+        result = world.run('preflight')
+        self.assertFailed(result, '/home/deck')
+        self.assertIn('open to other accounts', result.text)
+        self.assertIn('chmod 700 /home/deck', result.text)
+        self.assertEqual(self.main_check(world)['main-user']['status'], 'fail')
+
+    def test_preflight_counts_group_bits_as_open(self):
+        world = self.world()
+        (world.tree / 'home/deck').chmod(0o750)
+        result = world.run('preflight')
+        self.assertFailed(result, 'open to other accounts')
+        self.assertIn('chmod 700 /home/deck', result.text)
+
+    def test_preflight_refuses_a_main_home_that_is_a_link(self):
+        world = self.world()
+        real = world.tree / 'home/deck-real'
+        (world.tree / 'home/deck').rename(real)
+        (world.tree / 'home/deck').symlink_to('deck-real')
+        real.chmod(0o700)
+        result = world.run('preflight')
+        self.assertFailed(result, 'is a link')
+        self.assertIn('/home/deck', result.text)
+        self.assertEqual(self.main_check(world)['main-user']['status'], 'fail')
+
+    def test_an_install_on_an_open_home_is_refused_and_changes_nothing(self):
+        world = self.world()
+        (world.tree / 'home/deck').chmod(0o755)
+        before = world.snapshot(exclude=())
+        result = world.install(world.bundle(), '--no-start', *world.controllers())
+        self.assertFailed(result, 'open to other accounts')
+        self.assertIn('chmod 700 /home/deck', result.text)
+        self.assertFalse((world.tree / 'opt/dosplex').exists())
+        self.assertEqual(world.commands('useradd'), [])
+        self.assertEqual(world.snapshot(exclude=()), before)
+
+    def test_a_start_with_a_guest_home_opened_up_afterwards_is_refused_before_anything_is_touched(self):
+        world = self.world()
+        self.assertOk(world.install(world.bundle(), '--no-start'))
+        (world.tree / 'home/guest').chmod(0o755)
+        result = world.run('start')
+        self.assertFailed(result, '/home/guest', code=3)
+        self.assertIn('open to other accounts', result.text)
+        self.assertEqual([c for c in world.commands('steamosctl') if c['argv'][0].startswith('switch')], [])
+        self.assertEqual(world.events('trial.start'), [])
+        self.assertEqual(world.commands('systemd-run'), [])
+        self.assertEqual(world.run('repair').out.strip(), 'Nothing to repair.')
+
+    def test_private_homes_leave_the_main_account_check_ok(self):
+        world = self.world()
+        self.assertEqual(self.main_check(world)['main-user']['status'], 'ok')
+        self.assertOk(world.install(world.bundle(), '--no-start'))
+        self.assertOk(world.run('start'))
 
 
 def rewrite_manifest(bundle, change):
@@ -2106,6 +2216,18 @@ class Session(Base):
         self.assertEqual(done['data'], {'unassigned': ['/dev/hidraw2', '/dev/hidraw3', '/dev/hidraw6']})
         self.assertIn('controllers', dosplex.Session.MUTATING)
 
+    def test_a_deck_start_says_the_decks_own_controls_are_mains(self):
+        world = self.world(receivers=True)
+        world.add_builtin_deck()
+        self.assertOk(world.install(world.bundle(), '--guest-hid', '/dev/hidraw5', '--no-start'))
+        result = world.run('start', '--sample-seconds', '0.3', FAKE_UNASSIGNED='/dev/hidraw2,/dev/hidraw3')
+        self.assertOk(result)
+        self.assertIn("Controller slots of the receiver: /dev/hidraw2, /dev/hidraw3. The Steam Deck's own controls "
+                      "are Main's. The first other controller that wakes is the second player's while they have "
+                      "none; Devices in the menu changes it.", result.out)
+        self.assertNotIn("first controller that wakes is Main's", result.out)
+        self.assertEqual(dosplex.first_controller_rule(False)[:36], "The first controller that wakes is M")
+
     def test_a_receiver_without_other_slots_starts_exactly_as_before(self):
         world = self.world()
         self.assertOk(world.install(world.bundle(), *world.controllers(), '--no-start'))
@@ -2231,6 +2353,58 @@ class Session(Base):
         self.assertOk(again)
         self.assertIn('not running', again.out)
         self.assertEqual(len(world.events('trial.recover')), 1)
+
+    def desktop_switches(self, world):
+        return [c for c in world.commands('steamosctl') if c['argv'][0] == 'switch-to-desktop-mode']
+
+    def test_stop_to_desktop_from_a_gaming_start_ends_in_desktop_mode_and_a_plain_stop_does_not(self):
+        sentence = 'Switching SteamOS to Desktop mode.'
+        world, _ = self.started(desktop=False)
+        self.assertEqual(world.state()['session']['original'], 'gaming')
+        plain = world.run('stop')
+        self.assertOk(plain)
+        self.assertEqual(self.desktop_switches(world), [])
+        self.assertNotIn(sentence, plain.out)
+        world, _ = self.started(desktop=False)
+        result = world.run('stop', '--to-desktop')
+        self.assertOk(result)
+        self.assertIn(sentence, result.out)
+        (switch,) = self.desktop_switches(world)
+        self.assertEqual(switch['argv'], ['switch-to-desktop-mode', 'plasma.desktop'])
+        calls = world.calls()
+        recover = max(i for i, c in enumerate(calls) if c.get('event') == 'trial.recover')
+        self.assertLess(recover, calls.index(switch))
+        self.assertEqual(self.trial_roots(world), [])
+        self.assertEqual(json.loads((world.fake / 'steamos.json').read_text())['mode'], 'desktop')
+        records = [json.loads(line) for path in sorted((world.tree / 'var/lib/dosplex/journal').glob('*-stop.jsonl'))
+                   for line in path.read_text().splitlines()]
+        done = [r for r in records if r.get('step') == 'desktop-switch' and r['kind'] == 'done']
+        self.assertEqual([r['data'] for r in done], [{'returned_to_desktop': True}])
+        # Not running: today's answer, and no switch.
+        again = world.run('stop', '--to-desktop')
+        self.assertOk(again)
+        self.assertIn('not running', again.out)
+        self.assertEqual(len(self.desktop_switches(world)), 1)
+
+    def test_stop_to_desktop_from_a_desktop_start_switches_once(self):
+        world, _ = self.started()
+        self.assertOk(world.run('stop', '--to-desktop'))
+        self.assertEqual(len(self.desktop_switches(world)), 1)
+
+    def test_a_switch_that_fails_leaves_dosplex_stopped_and_says_how_to_switch_by_hand(self):
+        world, _ = self.started(desktop=False)
+        result = world.run('stop', '--to-desktop', FAKE_DESKTOP_SWITCH_FAIL='1')
+        self.assertOk(result)
+        self.assertIn('DosPlex is off, but SteamOS could not be switched to Desktop mode (', result.out)
+        self.assertIn('). Switch from the Steam menu: Power, Switch to Desktop.', result.out)
+        self.assertEqual(self.trial_roots(world), [])
+        self.assertIsNone(world.state()['trial'])
+        self.assertIn('Running: no', world.run('status').out)
+        self.assertEqual(world.run('repair').out.strip(), 'Nothing to repair.')
+
+    def test_stop_help_names_to_desktop(self):
+        world = self.world()
+        self.assertIn('--to-desktop', world.run('stop', '--help').out)
 
     def test_a_reboot_returns_to_stock_and_start_brings_dosplex_back(self):
         world, _ = self.started()
@@ -2369,6 +2543,60 @@ class Session(Base):
                 self.assertEqual(tx[-1]['outcome'], 'rolled-back')
                 self.assertEqual(world.run('repair').out.strip(), 'Nothing to repair.')
                 self.assertOk(world.run('start', *world.controllers(), '--sample-seconds', '0.3'))   # and it works again
+
+    MARKS = 'tmp/steamos-short-session-tracker'
+
+    def short_session_world(self):
+        world = self.world()
+        self.assertOk(world.install(world.bundle(), *world.controllers(), '--no-start'))
+        (world.tree / 'tmp').mkdir(exist_ok=True)
+        return world
+
+    def test_start_and_stop_clear_the_marks_of_steamos_short_session_tracker(self):
+        # SteamOS repairs Steam (a factory client, first-run questions) when a Steam session starts with three marks;
+        # DosPlex ends stock sessions on purpose, so it clears the marks it caused.
+        world = self.short_session_world()
+        marks = world.tree / self.MARKS
+        marks.write_text('1\n2\n3\n')
+        self.assertOk(world.run('start', *world.controllers(), '--sample-seconds', '0.3'))
+        self.assertFalse(marks.exists())
+        marks.write_text('1\n2\n3\n')
+        self.assertOk(world.run('stop'))
+        self.assertFalse(marks.exists())
+
+    def test_a_failed_start_that_rolls_back_leaves_no_short_session_marks(self):
+        world = self.short_session_world()
+        marks = world.tree / self.MARKS
+        marks.write_text('1\n2\n3\n')
+        result = world.run('start', *world.controllers(), '--sample-seconds', '0.3', FAKE_TRIAL_FAIL='after-root')
+        self.assertFailed(result, 'did not finish')
+        self.assertFalse(marks.exists())
+
+    def test_short_session_marks_that_are_not_a_regular_file_are_left_alone(self):
+        for kind in ('symlink', 'directory'):
+            with self.subTest(kind):
+                world = self.short_session_world()
+                marks = world.tree / self.MARKS
+                target = world.tree / 'var/tmp/marks-target'
+                target.write_text('1\n2\n3\n')
+                if kind == 'symlink':
+                    marks.symlink_to(target)
+                else:
+                    marks.mkdir()
+                    (marks / 'x').write_text('x')
+                for command in (('start', *world.controllers(), '--sample-seconds', '0.3'), ('stop',)):
+                    self.assertOk(world.run(*command))
+                    self.assertEqual(marks.is_symlink(), kind == 'symlink')
+                    self.assertTrue(marks.is_dir() if kind == 'directory' else marks.is_symlink())
+                    self.assertEqual(target.read_text(), '1\n2\n3\n')
+
+    def test_without_short_session_marks_start_and_stop_make_none(self):
+        world = self.short_session_world()
+        marks = world.tree / self.MARKS
+        self.assertOk(world.run('start', *world.controllers(), '--sample-seconds', '0.3'))
+        self.assertFalse(marks.exists() or marks.is_symlink())
+        self.assertOk(world.run('stop'))
+        self.assertFalse(marks.exists() or marks.is_symlink())
 
     def test_a_start_whose_stop_of_steam_times_out_is_said_in_plain_words(self):
         # Seen on the Deck: the stop of the stock Steam took the full time, and the TimeoutExpired reached the
@@ -2529,9 +2757,9 @@ class Interrupted(Base):
 
     Each point gets its own fake sysroot, so the points run in parallel threads."""
 
-    def points(self, prefix, run):
+    def points(self, prefix, run, **options):
         """The crash points one clean run passes, in order, found through DOSPLEX_TEST_FAULT_LOG."""
-        probe = self.world()
+        probe = self.world(**options)
         log = probe.root / 'faults.log'
         run(probe, DOSPLEX_TEST_FAULT_LOG=str(log))
         seen = []
@@ -2776,6 +3004,25 @@ class Interrupted(Base):
                              'plasma.desktop')
         self.each(points, work)
 
+    def test_stop_to_desktop_interrupted_at_every_point_is_finished_by_repair_in_desktop_mode(self):
+        def run(world, **env):
+            self.assertOk(world.install(world.bundle(), *world.controllers()))
+            self.assertOk(world.run('stop', '--to-desktop', **env))
+        points = self.points('stop:', run, desktop=False)
+        for expected in ('stop:begin', 'stop:done:stop-session', 'stop:intent:desktop-switch', 'stop:end'):
+            self.assertIn(expected, points)
+
+        def work(point):
+            world = self.world(desktop=False)
+            self.assertOk(world.install(world.bundle(), *world.controllers()))
+            self.crashes(world.run('stop', '--to-desktop', DOSPLEX_TEST_CRASH_AT=point), point)
+            self.assertOk(world.run('repair'))
+            self.assertEqual(world.units(), [])
+            self.assertIsNone(world.state()['trial'])
+            steam = json.loads((world.fake / 'steamos.json').read_text())
+            self.assertEqual((steam['mode'], steam.get('desktop_requested')), ('desktop', 'plasma.desktop'))
+        self.each(points, work)
+
     # --- uninstall -----------------------------------------------------------------------------------------
     def test_uninstall_interrupted_at_every_point_is_finished_by_repair(self):
         def run(world, **env):
@@ -2938,7 +3185,8 @@ class SeedContract(Base):
         self.assertEqual(self.parameters(self.external.run), ['root', 'main_hid', 'guest_hid', 'builtin_deck'])
         source = (ROOT / 'tools/dosplex').read_text()
         self.assertIn("trial.start(self.release, self.state['manifest_sha256'], 120, self.state['main_user'],\n"
-                      "                             GUEST_USER, device_view=True, keep_session=True, **deck)", source)
+                      "                             (self.state.get('guest') or {}).get('user') or player_accounts(self.env)[1], "
+                      "device_view=True, keep_session=True, **deck)", source)
 
     def test_the_trial_recovers_through_its_own_command_line(self):
         proc = subprocess.run([sys.executable, str(ROOT / 'packaging/steamos/session/root-session-trial.py'), 'recover', '--help'],
@@ -4498,7 +4746,9 @@ class Control(Base):
         got = self.ctl(world, 'operation', operation['id'], expect='ok')['data']['operation']
         self.assertEqual((got['id'], got['state']), (operation['id'], 'queued'))
         # While it waits, every other operation is busy, and status says what is going on.
-        self.ctl(world, 'start', expect='busy')
+        # A second start is not an error: the launcher shows nothing for it (it is the answer 'already-running').
+        again = self.ctl(world, 'start', expect='already-running')
+        self.assertEqual(again['message'], 'DosPlex is already starting.')
         self.ctl(world, 'stop', expect='busy')
         self.assertEqual(self.ctl(world, 'status')['data']['operation'],
                          {'id': operation['id'], 'action': 'start', 'state': 'queued'})
@@ -4531,6 +4781,39 @@ class Control(Base):
         self.assertIn('DosPlex stopped', finished['message'])
         self.assertFalse(self.ctl(world, 'status')['data']['running'])
         self.ctl(world, 'stop', expect='not-running')
+
+    def test_control_stop_to_desktop_carries_the_wish_into_the_operation(self):
+        world = self.installed()
+        self.ctl(world, 'stop', '--to-desktop', expect='not-running')
+        self.assertEqual(world.commands('systemd-run'), [])
+        self.assertEqual([c for c in world.commands('steamosctl') if c['argv'][0] == 'switch-to-desktop-mode'], [])
+        world = self.running(desktop=False)
+        answer = self.ctl(world, 'stop', '--to-desktop', expect='accepted')
+        finished = self.finish(world, answer)
+        self.assertEqual((finished['action'], finished['state'], finished['code']), ('stop', 'succeeded', 'ok'))
+        self.assertEqual(finished['message'], 'Switching SteamOS to Desktop mode.')
+        (switch,) = [c for c in world.commands('steamosctl') if c['argv'][0] == 'switch-to-desktop-mode']
+        self.assertEqual(switch['argv'], ['switch-to-desktop-mode', 'plasma.desktop'])
+        self.assertFalse(self.ctl(world, 'status')['data']['running'])
+        # A plain stop of a record without the wish does not switch.
+        world = self.running(desktop=False)
+        self.finish(world, self.ctl(world, 'stop', expect='accepted'))
+        self.assertEqual([c for c in world.commands('steamosctl') if c['argv'][0] == 'switch-to-desktop-mode'], [])
+
+    def test_a_failing_switch_of_a_control_stop_is_said_and_the_stop_still_succeeded(self):
+        world = self.running(desktop=False)
+        answer = self.ctl(world, 'stop', '--to-desktop', expect='accepted', FAKE_DESKTOP_SWITCH_FAIL='1')
+        finished = self.finish(world, answer)
+        self.assertEqual(finished['state'], 'succeeded')
+        self.assertIn('could not be switched to Desktop mode', finished['message'])
+        self.assertFalse(self.ctl(world, 'status')['data']['running'])
+
+    def test_control_stop_takes_only_to_desktop_and_names_it_in_its_help(self):
+        world = self.installed()
+        self.ctl(world, 'stop', '--bogus', expect='bad-request')
+        self.ctl(world, 'stop', '--to-desktop', '--to-desktop', expect='bad-request')
+        self.ctl(world, 'stop', 'now', expect='bad-request')
+        self.assertIn('--to-desktop', self.ctl(world, 'stop', '--help', expect='ok')['message'])
 
     def test_a_failed_start_is_reported_with_its_message_and_nothing_stays_busy(self):
         world = self.installed()
@@ -4570,6 +4853,28 @@ class Control(Base):
             self.ctl(world, 'start', expect='busy')
         finally:
             journal.close()
+        self.assertEqual(world.commands('systemd-run'), [])
+
+    def test_a_start_while_another_operation_runs_is_still_busy_and_says_which(self):
+        world = self.running()
+        (world.fake / 'hold').write_text('')
+        answer = self.ctl(world, 'stop', expect='accepted')
+        busy = self.ctl(world, 'start', expect='busy')
+        self.assertIn('Another operation is running (stop %s)' % answer['data']['operation']['id'], busy['message'])
+
+    def test_a_command_line_start_in_progress_is_not_an_error_for_a_second_start(self):
+        world = self.installed()
+        with mock.patch.dict(os.environ, {'DOSPLEX_TEST_ROOT_UID': str(UID)}):
+            journal = dosplex.Journal.open(dosplex.Env(world.tree), lock=True)
+            journal.begin('start')                 # the running start's open transaction
+            try:
+                self.ctl(world, 'start', expect='already-running')
+                self.ctl(world, 'stop', expect='busy')
+                result = world.run('start', '--sample-seconds', '0.3')
+                self.assertOk(result)
+                self.assertIn('DosPlex is already starting.', result.out)
+            finally:
+                journal.close()
         self.assertEqual(world.commands('systemd-run'), [])
 
     def test_a_service_that_dies_without_a_result_is_failed_or_interrupted(self):
@@ -4733,25 +5038,40 @@ SUBSYSTEM=="block", ACTION=="add|remove", KERNEL=="sd*|mmcblk*|nvme*|vd*", ENV{D
     RUN+="/usr/bin/systemctl --no-block start dosplex-game-library-disk@%k.service"
 '''
 
+    def first_install(self, *args, wants=True, tool=True, before=None, **options):
+        """A first install of a release that ships the store tool, as it is: (world, the install's result)."""
+        world = self.world(**options)
+        extra = {'bin/dosplex-game-store.py': FAKE_STORE.encode()} if tool else {}
+        (world.tree / 'etc/udev/rules.d').mkdir(parents=True)
+        if wants:
+            (world.tree / 'etc/systemd/system/multi-user.target.wants').mkdir()
+            (world.tree / 'etc/systemd/system/timers.target.wants').mkdir()
+        if before:
+            before(world)
+        result = world.install(world.bundle(extra=extra), '--no-start', *args)
+        return world, result
+
     def installed(self, wants=True, seed=False, tool=True, **options):
         world = self.world(**options)
         extra = {'bin/dosplex-game-store.py': FAKE_STORE.encode()} if tool else {}
         replace = {}
         if seed:
             replace['tools/root-session-trial.py'] = FAKE_TRIAL.replace(
-                "layout='vertical', test_hooks=False):", "layout='vertical', test_hooks=False, game_store=None):").replace(
-                '        native_relay=native_relay, layout=layout, test_hooks=test_hooks)\n    failure',
-                '        native_relay=native_relay, layout=layout, test_hooks=test_hooks, game_store=game_store)\n    failure').encode()
+                "layout='vertical', test_hooks=False,\n          quad_users=None):",
+                "layout='vertical', test_hooks=False, game_store=None, quad_users=None):").replace(
+                '        native_relay=native_relay, layout=layout, test_hooks=test_hooks, quad_users=quad_users)\n    failure',
+                '        native_relay=native_relay, layout=layout, test_hooks=test_hooks, game_store=game_store, quad_users=quad_users)\n    failure').encode()
         (world.tree / 'etc/udev/rules.d').mkdir(parents=True)
         if wants:
             (world.tree / 'etc/systemd/system/multi-user.target.wants').mkdir()
             (world.tree / 'etc/systemd/system/timers.target.wants').mkdir()
-        self.assertOk(world.install(world.bundle(extra=extra, replace=replace), '--no-start'))
+        # An install turns the library on by itself; these tests start from a library that is off.
+        self.assertOk(world.install(world.bundle(extra=extra, replace=replace), '--no-start', '--no-library'))
         world.reset_baseline()
         return world
 
     def on(self, world, *args, **extra):
-        return world.run('library', 'on', '--experimental', *args, **extra)
+        return world.run('library', 'on', *args, **extra)
 
     def store(self, world, verb=None):
         return [(c['verb'], c['argv']) for c in world.events('store') if verb in (None, c['verb'])]
@@ -4833,17 +5153,73 @@ SUBSYSTEM=="block", ACTION=="add|remove", KERNEL=="sd*|mmcblk*|nvme*|vd*", ENV{D
         self.assertEqual(world.snapshot(exclude=()), world.initial_full)
         self.assertEqual(self.store(world), [])
 
-    def test_the_library_is_turned_on_only_with_the_word_experimental(self):
-        # ADR-026: the shared game library stays in the program, off, and is turned on knowingly.
+    def test_the_library_is_turned_on_without_a_flag_and_the_old_flag_still_works(self):
         world = self.installed()
-        refused = world.run('library', 'on')
-        self.assertFailed(refused, 'experimental', code=3)
-        self.assertIn('library on --experimental', refused.text)
-        self.assertIsNone(world.state().get('game_store'))
-        self.assertEqual(self.store(world), [])
         self.assertOk(self.on(world))
-        self.assertIn('Shared game library: on (', world.run('status').out)
-        self.assertIn('), experimental', world.run('status').out)
+        self.assertEqual(world.state()['game_store'], self.PLACE)
+        status = world.run('status').out
+        self.assertIn('Shared game library: on (', status)
+        self.assertNotIn('experimental', status.split('Shared game library')[1].splitlines()[0])
+        world = self.installed()
+        self.assertOk(self.on(world, '--experimental'))
+        self.assertEqual(world.state()['game_store'], self.PLACE)
+
+    # --- install turns it on -------------------------------------------------------------------------------
+    # The program says its own path where a command is named, so only the words are compared.
+    ONE_LINE = ('The shared game library is on: games installed by one player show up for the other at the next '
+                'start of DosPlex. Turn it off with: sudo ')
+
+    def test_a_first_install_turns_the_library_on_and_says_so_in_one_line(self):
+        world, result = self.first_install()
+        self.assertOk(result)
+        self.assertEqual(world.state()['game_store'], self.PLACE)
+        self.assertIn(self.ONE_LINE, result.out)
+        self.assertIn(' library off\n', result.out)
+        self.assertIn('sudo %s library off\n' % (world.tree / 'opt/dosplex/bin/dosplex'), result.out)
+        self.assertNotIn('Games are shared automatically', result.out)
+        self.assertNotIn('could not be turned on', result.out)
+        self.assertEqual([verb for verb, _ in self.store(world)], ['on'])
+        self.assertLess(result.out.index(self.ONE_LINE), result.out.index('You can start DosPlex'))
+        self.assertEqual(world.journal()['0002-library.jsonl'][-1]['outcome'], 'complete')
+
+    def test_a_first_install_with_no_library_leaves_the_library_off(self):
+        world, result = self.first_install('--no-library')
+        self.assertOk(result)
+        self.assertNotIn('game_store', world.state())
+        self.assertNotIn('shared game library', result.out)
+        self.assertEqual(self.store(world), [])
+
+    def test_an_install_over_an_install_with_the_library_off_leaves_it_off(self):
+        world = self.installed()
+        newer = world.bundle('newer', version='0.1.0-next', extra={'bin/dosplex-game-store.py': FAKE_STORE.encode()})
+        result = world.install(newer, '--no-start')
+        self.assertOk(result)
+        self.assertEqual(world.state()['version'], '0.1.0-next')
+        self.assertNotIn('game_store', world.state())
+        self.assertNotIn('shared game library', result.out)
+        self.assertEqual(self.store(world), [])
+
+    def test_an_install_over_an_install_with_the_library_on_leaves_it_on_and_says_nothing_new(self):
+        world = self.turned_on()
+        newer = world.bundle('newer', version='0.1.0-next', extra={'bin/dosplex-game-store.py': FAKE_STORE.encode()})
+        result = world.install(newer, '--no-start')
+        self.assertOk(result)
+        self.assertEqual(world.state()['game_store'], self.PLACE)
+        self.assertNotIn(self.ONE_LINE, result.out)
+        self.assertEqual(len(self.store(world)), 1)
+
+    def test_a_first_install_that_cannot_turn_the_library_on_still_installs(self):
+        def failing(world):
+            self.canned(world, 'store-fail-on', 'no room')
+        world, result = self.first_install(before=failing)
+        self.assertOk(result)
+        self.assertEqual(world.state()['version'], '0.1.0-test')
+        self.assertNotIn('game_store', world.state())
+        self.assertIn('The shared game library could not be turned on: ', result.out)
+        self.assertIn('Try: sudo %s library on\n' % (world.tree / 'opt/dosplex/bin/dosplex'), result.out)
+        self.assertNotIn(self.ONE_LINE, result.out)
+        self.assertEqual(world.journal()['0002-library.jsonl'][-1]['outcome'], 'rolled-back')
+        self.assertIn('You can start DosPlex', result.out)
 
     def test_on_refuses_what_it_cannot_do_and_changes_nothing(self):
         world = self.installed()
@@ -5204,7 +5580,7 @@ SUBSYSTEM=="block", ACTION=="add|remove", KERNEL=="sd*|mmcblk*|nvme*|vd*", ENV{D
         place = self.place(world)
         place.mkdir(parents=True, exist_ok=True)
         (place / 'config.json').write_text(json.dumps({'version': 1, 'mode': 'on', 'users': ['deck', 'guest']}))
-        self.assertIn('Shared game library: on (%s), experimental' % self.PLACE, world.run('status').out)
+        self.assertIn('Shared game library: on (%s)' % self.PLACE, world.run('status').out)
         (place / 'config.json').write_text(json.dumps({'version': 1, 'mode': 'leaving', 'users': ['deck', 'guest']}))
         self.assertIn('Shared game library: leaving, every game goes back', world.run('status').out)
         self.left_at_a_start(world)
@@ -5678,19 +6054,150 @@ SUBSYSTEM=="block", ACTION=="add|remove", KERNEL=="sd*|mmcblk*|nvme*|vd*", ENV{D
         self.assertIn('not on', result.err)
 
     # --- the rest of the program ------------------------------------------------------------------------
-    def test_uninstall_is_refused_while_the_library_is_on_and_works_after_it_left(self):
+    # --- uninstall while the library is on: the games go back first ----------------------------------------
+    STATUS = {'config': {'mode': 'on'}, 'apps': {'620': {'appid': '620', 'name': 'Portal 2', 'shared_by': 'deck'},
+                                                 '70': {'appid': '70', 'name': 'Half-Life', 'shared_by': 'deck'},
+                                                 '10': {'appid': '10', 'name': 'Counter-Strike', 'shared_by': 'guest'}}}
+
+    def test_uninstall_without_a_terminal_and_without_the_flag_asks_for_the_flag_and_changes_nothing(self):
         world = self.turned_on()
         before = world.snapshot(exclude=())
         result = world.run('uninstall', '--remove-guest', '--yes')
         self.assertFailed(result, code=3)
-        for words in ('shared game library is on', 'library off', 'restart the machine'):
+        for words in ('shared game library is on', 'uninstall --give-games-back'):
             self.assertIn(words, result.err)
         self.assertEqual(world.snapshot(exclude=()), before)
         self.assertEqual(world.commands('systemd-run'), [])
+        self.assertEqual(self.store(world, 'off'), [])
+
+    def test_uninstall_asks_and_anything_but_yes_cancels_with_the_library_still_on(self):
+        world = self.turned_on()
+        self.canned(world, 'store-status.json', self.STATUS)
+        before = world.snapshot(exclude=())
+        for answer in ('no\n', '\n', 'yes please\n'):
+            result = world.run('uninstall', input=answer, DOSPLEX_TEST_TTY='1')
+            self.assertFailed(result)
+            self.assertIn('Cancelled. Nothing was changed.', result.err)
+            self.assertIn('2 games go back to deck and 1 to guest before DosPlex is removed.', result.out)
+            self.assertIn('Type yes to continue', result.out)
+            self.assertEqual(world.snapshot(exclude=()), before)
+        self.assertEqual(self.store(world, 'off'), [])
+        self.assertEqual(world.commands('systemd-run'), [])
+        self.assertEqual(world.state()['game_store'], self.PLACE)
+
+    def test_uninstall_with_yes_gives_the_games_back_through_the_helper_and_removes_dosplex(self):
+        world = self.turned_on()
+        self.canned(world, 'store-status.json', self.STATUS)
+        result = world.run('uninstall', input='yes\n', DOSPLEX_TEST_TTY='1')
+        self.assertOk(result)
+        self.assertIn('Every shared game is back with its account.', result.out)
+        self.assertNotIn('Steam was closed for this', result.out)
+        self.assertEqual(self.store(world, 'off'), [])          # no session was running: the helper marks the store
+        (leave,) = world.events('library-leave')
+        release = world.tree / 'opt/dosplex/releases/0.1.0-test'
+        self.assertEqual(leave['argv'], ['--main-user', 'deck', '--store', str(self.place(world)),
+                                         '--store-tool', str(release / 'bin/dosplex-game-store.py')])
+        self.assertFalse((world.tree / self.UNIT).exists())
+        self.assertFalse(os.path.lexists(world.tree / self.LINK))
+        self.assertFalse((world.tree / 'var/lib/dosplex/state.json').exists())
+        self.assertFalse((world.tree / 'opt/dosplex/releases').exists())
+
+    def test_uninstall_with_the_flag_needs_no_terminal_and_does_not_mark_a_store_that_is_leaving_again(self):
+        world = self.turned_on()
         self.assertOk(world.run('library', 'off'))
-        self.canned(world, 'store-slot.json', {'left': True})
-        self.assertOk(world.run('library', 'slot'))
-        self.assertOk(world.run('uninstall', '--remove-guest', '--yes'))
+        self.assertEqual(len(self.store(world, 'off')), 1)
+        (self.place(world) / 'config.json').write_text('{"mode": "leaving"}')
+        self.assertOk(world.run('uninstall', '--give-games-back'))
+        self.assertEqual(len(self.store(world, 'off')), 1)
+        self.assertEqual(len(world.events('library-leave')), 1)
+        self.assertFalse((world.tree / 'var/lib/dosplex/state.json').exists())
+
+    def test_a_game_the_slot_keeps_stops_the_uninstall_before_anything_is_removed(self):
+        world = self.turned_on()
+        self.canned(world, 'leave.json', {'slot': {'left': False, 'restore': {'restored': ['620'], 'kept': ['70']}},
+                                          'steam': 'restarted', 'error': None})
+        result = world.run('uninstall', '--give-games-back')
+        self.assertFailed(result)
+        for words in ('1 given back', '1 could not be given back and stay shared', 'library status',
+                      'DosPlex is still installed', 'To keep the library, run: sudo', 'library on'):
+            self.assertIn(words, result.err)
+        self.assertEqual(world.state()['game_store'], self.PLACE)
+        self.assertEqual(world.state()['version'], '0.1.0-test')
+        self.assertTrue((world.tree / self.UNIT).exists())
+        self.assertTrue((world.tree / 'opt/dosplex/releases/0.1.0-test').is_dir())
+        # The journal is clean again: the uninstall can be run once the game is free.
+        self.canned(world, 'leave.json', {'slot': {'left': True}, 'steam': 'restarted', 'error': None})
+        self.assertOk(world.run('uninstall', '--give-games-back'))
+
+    def test_a_helper_that_failed_shows_its_own_line(self):
+        world = self.turned_on()
+        self.canned(world, 'leave.json', {'slot': None, 'steam': 'not-running',
+                                          'error': 'A game or another program is open in Steam. Close it and run this again.'})
+        result = world.run('uninstall', '--give-games-back')
+        self.assertFailed(result)
+        self.assertTrue(result.err.strip().endswith(
+            'A game or another program is open in Steam. Close it and run this again. Nothing was changed.'), result.err)
+        self.assertNotIn('library on', result.err)
+        self.assertEqual(world.state()['game_store'], self.PLACE)
+        self.assertEqual(json.loads((self.place(world) / 'config.json').read_text())['mode'], 'on')
+        self.assertEqual(self.store(world, 'off'), [])
+
+    def test_steam_that_the_helper_closed_in_desktop_mode_is_said(self):
+        world = self.turned_on()
+        self.canned(world, 'leave.json', {'slot': {'left': True}, 'steam': 'closed', 'error': None})
+        result = world.run('uninstall', '--give-games-back')
+        self.assertOk(result)
+        self.assertIn('Every shared game is back with its account.\nSteam was closed for this. Open it again when you want.',
+                      result.out)
+
+    def test_a_disk_that_is_not_connected_refuses_before_any_change(self):
+        world = self.turned_on()
+        self.canned(world, 'store-status.json', dict(self.STATUS, disks=[
+            {'root': '/run/media/deck/USB/dosplex-library/disk', 'mount': '/run/media/deck/USB', 'present': False,
+             'reason': 'not mounted'}]))
+        before = world.snapshot(exclude=())
+        for args in (('--give-games-back',), ()):
+            result = world.run('uninstall', *args, input='yes\n', DOSPLEX_TEST_TTY='1')
+            self.assertFailed(result, code=3)
+            self.assertIn('not connected: /run/media/deck/USB', result.err)
+            self.assertIn('Nothing was changed', result.err)
+            self.assertEqual(world.snapshot(exclude=()), before)
+        self.assertEqual(self.store(world, 'off'), [])
+        self.assertEqual(world.events('library-leave'), [])
+
+    def test_a_release_whose_helper_cannot_give_the_games_back_gets_the_old_advice(self):
+        world = self.turned_on()
+        (world.fake / 'leave-unknown').write_text('1')
+        result = world.run('uninstall', '--give-games-back')
+        self.assertFailed(result)
+        self.assertIn('this release cannot give the games back in one step. Run: sudo ', result.err)
+        self.assertIn('library off, restart the machine, then uninstall.', result.err)
+        self.assertEqual(world.state()['version'], '0.1.0-test')
+        self.assertTrue((world.tree / self.UNIT).exists())
+
+    def test_a_library_that_already_left_is_finished_by_uninstall_without_the_helper(self):
+        world = self.turned_on()
+        self.assertOk(world.run('library', 'off'))
+        self.left_at_a_start(world)
+        self.assertOk(world.run('uninstall'))
+        self.assertEqual(world.events('library-leave'), [])
+        self.assertFalse((world.tree / self.UNIT).exists())
+        self.assertFalse((world.tree / 'var/lib/dosplex/state.json').exists())
+
+    def test_the_policy_allows_only_the_installed_releases_helper_with_the_one_verb(self):
+        world = self.turned_on()
+        with mock.patch.dict(os.environ, {'DOSPLEX_TEST_ROOT_UID': str(UID)}):
+            env = dosplex.Env(world.tree)
+        release = world.tree / 'opt/dosplex/releases/0.1.0-test'
+        helper = str(release / 'tools/root-session-trial.py')
+        tool = str(release / 'bin/dosplex-game-store.py')
+        good = [sys.executable, helper, 'library-leave', '--main-user', 'deck', '--store', '/x', '--store-tool', tool]
+        dosplex.check_command(env, good)
+        other = world.tree / 'opt/dosplex/releases/0.1.0-other/tools/root-session-trial.py'
+        for argv in (good[:2] + ['recover', '--root', '/x'], good[:-1] + [str(release / 'bin/other.py')], good + ['--extra'],
+                     [sys.executable, str(other)] + good[2:], [sys.executable, '/tmp/root-session-trial.py'] + good[2:]):
+            with self.assertRaises(dosplex.PolicyError):
+                dosplex.check_command(env, argv)
 
     def test_start_gives_the_store_only_to_a_seed_that_can_take_it(self):
         world = self.installed(seed=True)
@@ -5755,7 +6262,7 @@ SUBSYSTEM=="block", ACTION=="add|remove", KERNEL=="sd*|mmcblk*|nvme*|vd*", ENV{D
             self.assertIn('usage: dosplex library ' + action, result.out)
         self.assertFailed(world.run('library'), code=2)
         page = (ROOT / 'docs/steamos-installation.md').read_text()
-        self.assertIn('## Shared game library (experimental)', page)
+        self.assertIn('## Shared game library', page)
         for words in ('dosplex library on', 'dosplex library share', 'dosplex library slot', 'dosplex library off',
                       'dosplex library status', 'dosplex-game-library.service', 'dosplex library auto off',
                       'dosplex library forget', 'dosplex-game-library-auto.timer', 'file lists'):
@@ -5795,8 +6302,8 @@ class StartLayoutAndBoot(Base):
 
     def test_a_release_that_cannot_take_a_layout_refuses_one_that_is_not_the_default(self):
         world = self.world()
-        old = FAKE_TRIAL.replace(", layout='vertical', test_hooks=False):", '):').replace(
-            ', layout=layout, test_hooks=test_hooks)', ')')
+        old = FAKE_TRIAL.replace(", layout='vertical', test_hooks=False,\n          quad_users=None):", ', quad_users=None):').replace(
+            ', layout=layout, test_hooks=test_hooks, quad_users=quad_users)', ', quad_users=quad_users)')
         self.assertNotEqual(old, FAKE_TRIAL)
         self.assertOk(world.install(world.bundle(replace={'tools/root-session-trial.py': old.encode()}), '--no-start'))
         result = world.run('start', '--layout', 'single')
@@ -6054,6 +6561,553 @@ class StartLayoutAndBoot(Base):
         self.assertEqual([c['argv'] for c in self.switches(world)], [['switch-to-game-mode']])
 
 
+class QuadPlex(Base):
+    """`dosplex start --quadplex` (experimental): two more accounts, one per bottom quadrant."""
+
+    def installed(self, **options):
+        world = self.world(**options)
+        self.assertOk(world.install(world.bundle(), '--no-start'))
+        return world
+
+    def accounts(self, world):
+        return [line.split(':')[0] for line in world.users()[0].splitlines()]
+
+    def test_start_without_the_option_is_what_it_was_and_keeps_no_trace(self):
+        world = self.installed()
+        before = self.accounts(world)
+        self.assertOk(world.run('start'))
+        (event,) = world.events('trial.start')
+        self.assertIsNone(event['quad_users'])
+        self.assertEqual(self.accounts(world), before)
+        self.assertNotIn('quadplex', world.state())
+        self.assertNotIn('quadplex', world.state()['trial'])
+
+    def test_it_creates_the_default_accounts_like_guests_and_records_them(self):
+        world = self.installed()
+        self.assertOk(world.run('start', '--quadplex'))
+        (event,) = world.events('trial.start')
+        self.assertEqual(event['quad_users'], ['guest2', 'guest3'])
+        self.assertEqual(event['layout'], 'vertical')
+        for name in ('guest2', 'guest3'):
+            self.assertIn(name, self.accounts(world))
+            self.assertEqual(stat.S_IMODE(os.lstat(world.tree / 'home' / name).st_mode), 0o700)
+        useradd = [c['argv'][-1] for c in world.commands('useradd')]
+        self.assertEqual(useradd, ['guest', 'guest2', 'guest3'])
+        for call in world.commands('useradd'):
+            self.assertNotIn('--groups', call['argv'])
+            self.assertNotIn('-G', call['argv'])
+        state = world.state()
+        self.assertTrue(state['trial']['quadplex'])
+        self.assertEqual(state['quadplex']['users'], ['guest2', 'guest3'])
+        self.assertEqual([a['user'] for a in state['quadplex']['accounts']], ['guest2', 'guest3'])
+        for account in state['quadplex']['accounts']:
+            self.assertEqual(account['origin'], 'created')
+            self.assertEqual(set(account), {'user', 'uid', 'gid', 'home', 'origin', 'home_mode_before'})
+        records = world.journal()['0002-start.jsonl']
+        self.assertEqual(records[0]['quadplex'], {'users': ['guest2', 'guest3']})
+        steps = [r['step'] for r in records if r['kind'] == 'done']
+        self.assertLess(steps.index('quad-account:guest2'), steps.index('trial'))
+        status = world.run('status')
+        self.assertIn('QuadPlex (experimental): extra accounts guest2, guest3', status.out)
+        self.assertIn('Player3', status.out)
+        self.assertIn('side4', status.out)
+
+    def test_the_mode_stands_alone_and_there_is_no_option_for_the_names(self):
+        world = self.installed()
+        self.assertFailed(world.run('start', '--quad-users', 'a,b'), code=2)
+        self.assertFailed(world.run('start', '--quadplex', '--layout', 'single'), 'its own layout', code=2)
+        self.assertEqual(world.events('trial.start'), [])
+        world = self.installed(desktop=False)
+        self.assertFailed(world.run('start', '--quadplex', '--boot'), 'its own layout', code=2)
+        self.assertEqual(world.events('trial.start'), [])
+
+    def test_an_existing_account_that_would_void_the_isolation_is_refused(self):
+        for group in ('input', 'audio', 'seat'):
+            with self.subTest(group=group):
+                world = self.installed()
+                with (world.tree / 'etc/passwd').open('a') as stream:
+                    stream.write('guest2:x:1600:1600::' + '/home/' + 'guest2:/bin/bash\n')
+                with (world.tree / 'etc/group').open('a') as stream:
+                    stream.write('guest2:x:1600:\n%s:x:%d:guest2\n' % (group, 900 + len(group)))
+                (world.tree / 'home/guest2').mkdir()
+                world.reset_baseline()
+                result = world.run('start', '--quadplex')
+                self.assertFailed(result, 'cannot be adopted', code=3)
+                self.assertIn(group, result.err)
+                self.assertEqual(world.events('trial.start'), [])
+
+    def test_an_existing_foreign_account_is_adopted_but_never_removed(self):
+        world = self.installed()
+        with (world.tree / 'etc/passwd').open('a') as stream:
+            stream.write('guest2:x:1600:1600::' + '/home/' + 'guest2:/bin/bash\n')
+        with (world.tree / 'etc/group').open('a') as stream:
+            stream.write('guest2:x:1600:\n')
+        (world.tree / 'home/guest2').mkdir()
+        (world.tree / 'home/guest2').chmod(0o755)
+        self.assertOk(world.run('start', '--quadplex'))
+        origins = {a['user']: a['origin'] for a in world.state()['quadplex']['accounts']}
+        self.assertEqual(origins, {'guest2': 'adopted-foreign', 'guest3': 'created'})
+        self.assertEqual(stat.S_IMODE(os.lstat(world.tree / 'home/guest2').st_mode), 0o700)
+        self.assertOk(world.run('stop'))
+        self.assertOk(world.run('uninstall', '--remove-guest', '--yes'))
+        self.assertIn('guest2', self.accounts(world))
+        self.assertTrue((world.tree / 'home/guest2').is_dir())
+        self.assertNotIn('guest3', self.accounts(world))
+        self.assertNotIn('guest', self.accounts(world))
+
+    def test_a_failed_start_gives_back_the_accounts_it_made(self):
+        world = self.installed()
+        self.assertFailed(world.run('start', '--quadplex', FAKE_TRIAL_FAIL='before-root'),
+                          'fake trial failed before it created anything')
+        self.assertEqual(world.state().get('quadplex'), None)
+        self.assertEqual([c['argv'][-1] for c in world.commands('userdel')], ['guest2', 'guest3'])
+        for name in ('guest2', 'guest3'):
+            self.assertNotIn(name, self.accounts(world))
+            self.assertFalse((world.tree / 'home' / name).exists())
+        self.assertIn('guest', self.accounts(world))
+
+    def test_a_release_that_cannot_start_quadplex_says_so(self):
+        world = self.world()
+        old = FAKE_TRIAL.replace(", layout='vertical', test_hooks=False,\n          quad_users=None):", '):').replace(
+            ', layout=layout, test_hooks=test_hooks, quad_users=quad_users)', ')').replace(
+            "    if quad_users:\n        transaction", "    if False:\n        transaction")
+        self.assertOk(world.install(world.bundle(replace={'tools/root-session-trial.py': old.encode()}), '--no-start'))
+        result = world.run('start', '--quadplex')
+        self.assertFailed(result, 'this release cannot start with --quadplex')
+        self.assertNotIn('guest2', self.accounts(world))               # rolled back with the rest
+        self.assertOk(world.run('start'))
+
+    def test_uninstall_removes_the_extra_accounts_only_with_remove_guest_and_the_same_checks(self):
+        world = self.installed()
+        self.assertOk(world.run('start', '--quadplex'))
+        self.assertOk(world.run('stop'))
+        (world.tree / 'home/guest2/precious-save').write_text('save')
+        self.assertFailed(world.run('uninstall', '--remove-guest'), 'needs a terminal')
+        self.assertEqual(world.commands('userdel'), [])
+        home = world.tree / 'home'
+        for wrong in ('yes\n', '\n'):
+            self.assertFailed(world.run('uninstall', '--remove-guest', input=wrong, DOSPLEX_TEST_TTY='1'), 'Not confirmed')
+        # Guest's path is right but guest2's is not typed: nothing is removed.
+        result = world.run('uninstall', '--remove-guest', input=str(home / 'guest') + '\nno\n', DOSPLEX_TEST_TTY='1')
+        self.assertFailed(result, 'Not confirmed')
+        self.assertTrue((home / 'guest2/precious-save').is_file())
+        self.assertEqual(world.commands('userdel'), [])
+        result = world.run('uninstall', '--remove-guest',
+                           input='\n'.join(str(home / name) for name in ('guest', 'guest2', 'guest3')) + '\n',
+                           DOSPLEX_TEST_TTY='1')
+        self.assertOk(result)
+        self.assertEqual(sorted(c['argv'][-1] for c in world.commands('userdel')), ['guest', 'guest2', 'guest3'])
+        for name in ('guest', 'guest2', 'guest3'):
+            self.assertFalse((home / name).exists())
+        self.assertEqual(world.snapshot(), world.initial)
+        self.assertEqual(world.users(), world.initial_users)
+
+    def test_a_plain_uninstall_keeps_the_extra_accounts(self):
+        world = self.installed()
+        self.assertOk(world.run('start', '--quadplex'))
+        self.assertOk(world.run('stop'))
+        self.assertOk(world.run('uninstall'))
+        self.assertEqual(world.commands('userdel'), [])
+        for name in ('guest', 'guest2', 'guest3'):
+            self.assertTrue((world.tree / 'home' / name).is_dir())
+
+    # --- the account question of an uninstall, and extra accounts that stay known --------------------------
+    def quad_world(self, **options):
+        world = self.installed(**options)
+        self.assertOk(world.run('start', '--quadplex'))
+        self.assertOk(world.run('stop'))
+        return world
+
+    def paths(self, world, *names):
+        return '\n'.join(str(world.tree / 'home' / name) for name in names) + '\n'
+
+    def present(self, world):
+        return sorted(name for name in ('guest', 'guest2', 'guest3') if (world.tree / 'home' / name).is_dir())
+
+    def ask(self, world, answer, *flags, **extra):
+        return world.run('uninstall', *flags, input=answer, DOSPLEX_TEST_TTY='1', **extra)
+
+    def test_a_kept_extra_account_is_remembered_and_adopted_as_dosplexs_again(self):
+        world = self.quad_world()
+        self.assertOk(world.run('uninstall'))
+        self.assertEqual(self.present(world), ['guest', 'guest2', 'guest3'])
+        kept = [r for records in world.journal().values() for r in records
+                if r['kind'] == 'done' and r.get('step', '').startswith('quad-account:') and r['data'].get('action') == 'kept']
+        self.assertEqual(sorted(r['step'] for r in kept[-2:]), ['quad-account:guest2', 'quad-account:guest3'])
+        self.assertIn('--remove-extra-accounts', world.run('status').out)
+        self.assertOk(world.install(world.bundle(), '--no-start'))
+        self.assertOk(world.run('start', '--quadplex'))
+        origins = {a['user']: a['origin'] for a in world.state()['quadplex']['accounts']}
+        self.assertEqual(origins, {'guest2': 'adopted-dosplex', 'guest3': 'adopted-dosplex'})
+        self.assertOk(world.run('stop'))
+        self.assertOk(world.run('uninstall', '--remove-guest', '--yes'))
+        self.assertEqual(self.present(world), [])
+
+    def test_a_kept_extra_account_is_foreign_when_the_account_is_not_the_one_the_journal_knows(self):
+        world = self.quad_world()
+        self.assertOk(world.run('uninstall'))
+        passwd = world.tree / 'etc/passwd'
+        passwd.write_text(passwd.read_text().replace('guest2:x:', 'guest2:x:7', 1))   # another uid: not the same account
+        self.assertOk(world.install(world.bundle(), '--no-start'))
+        self.assertOk(world.run('start', '--quadplex'))
+        origins = {a['user']: a['origin'] for a in world.state()['quadplex']['accounts']}
+        self.assertEqual(origins['guest2'], 'adopted-foreign')
+        self.assertEqual(origins['guest3'], 'adopted-dosplex')
+
+    def test_the_question_with_three_accounts_and_every_answer(self):
+        cases = [('\n', []), ('1\n', []), ('2\n' + '', ['guest2', 'guest3']), ('3\n', ['guest', 'guest2', 'guest3'])]
+        for answer, gone in cases:
+            with self.subTest(answer=answer):
+                world = self.quad_world()
+                typed = answer + self.paths(world, *gone)
+                result = self.ask(world, typed)
+                self.assertOk(result)
+                for line in ('DosPlex made these accounts on this device: Guest, guest2, guest3.',
+                             'Each has its own Steam library and saves in its home folder.',
+                             '  1  Keep them all', '  2  Remove guest2 and guest3, keep Guest', '  3  Remove them all',
+                             '  4  Choose for each account', 'Type a number. Enter keeps them all:'):
+                    self.assertIn(line, result.out)
+                self.assertEqual(self.present(world), sorted({'guest', 'guest2', 'guest3'} - set(gone)))
+
+    def test_choose_for_each_account_asks_one_by_one(self):
+        world = self.quad_world()
+        result = self.ask(world, '4\nno\nyes\n\n' + self.paths(world, 'guest2'))
+        self.assertOk(result)
+        for name in ('Guest', 'guest2', 'guest3'):
+            self.assertIn('Remove %s? Type yes to remove it, anything else keeps it:' % name, result.out)
+        self.assertEqual(self.present(world), ['guest', 'guest3'])
+        # The account that stays is remembered, the one that went is not.
+        self.assertOk(world.install(world.bundle(), '--no-start'))
+        self.assertOk(world.run('start', '--quadplex'))
+
+    def test_a_reply_that_is_not_in_the_list_cancels_and_changes_nothing(self):
+        for garbage in ('7\n', 'x\n', '0\n', '-1\n'):
+            with self.subTest(garbage):
+                world = self.quad_world()
+                before = world.snapshot(exclude=())
+                result = self.ask(world, garbage)
+                self.assertFailed(result, 'Cancelled. Nothing was changed.')
+                self.assertEqual(world.snapshot(exclude=()), before)
+
+    def test_a_removal_that_is_not_confirmed_by_typing_the_path_stops_before_the_uninstall(self):
+        world = self.quad_world()
+        result = self.ask(world, '3\nno\n')
+        self.assertFailed(result, 'Not confirmed')
+        self.assertEqual(self.present(world), ['guest', 'guest2', 'guest3'])
+        self.assertTrue((world.tree / 'opt/dosplex/current').is_symlink())
+
+    def test_the_question_with_only_guest(self):
+        world = self.installed()
+        for answer, gone in (('\n', False), ('1\n', False), ('2\n', True)):
+            with self.subTest(answer=answer):
+                world = self.installed()
+                result = self.ask(world, answer + (str(world.tree / 'home/guest') + '\n' if gone else ''))
+                self.assertOk(result)
+                for line in ('DosPlex made the Guest account on this device.',
+                             'It has its own Steam library and saves in its home folder.', '  1  Keep it', '  2  Remove it',
+                             'Type a number. Enter keeps it:'):
+                    self.assertIn(line, result.out)
+                self.assertNotIn('Choose for each account', result.out)
+                self.assertEqual((world.tree / 'home/guest').exists(), not gone)
+
+    def test_a_guest_that_was_here_before_is_not_offered_and_the_extras_are(self):
+        world = self.installed()
+        state = world.state()
+        state['guest']['origin'] = 'adopted-foreign'
+        (world.tree / 'var/lib/dosplex/state.json').write_text(json.dumps(state))
+        self.assertOk(world.run('start', '--quadplex'))
+        self.assertOk(world.run('stop'))
+        state = world.state()
+        state['guest']['origin'] = 'adopted-foreign'
+        (world.tree / 'var/lib/dosplex/state.json').write_text(json.dumps(state))
+        result = self.ask(world, '2\n' + self.paths(world, 'guest2', 'guest3'))
+        self.assertOk(result)
+        self.assertIn('Guest was on this device before DosPlex, so DosPlex leaves it.', result.out)
+        self.assertIn('DosPlex made these accounts on this device: guest2, guest3.', result.out)
+        self.assertNotIn('keep Guest', result.out)
+        self.assertEqual(self.present(world), ['guest'])
+
+    def test_remove_extra_accounts_removes_the_extras_and_keeps_guest_without_a_question(self):
+        world = self.quad_world()
+        (world.tree / 'home/guest/precious-save').write_text('save')
+        self.assertFailed(world.run('uninstall', '--remove-extra-accounts'), 'needs a terminal')
+        result = self.ask(world, self.paths(world, 'guest2', 'guest3'), '--remove-extra-accounts')
+        self.assertOk(result)
+        self.assertNotIn('Type a number', result.out)
+        self.assertEqual(self.present(world), ['guest'])
+        self.assertTrue((world.tree / 'home/guest/precious-save').is_file())
+        self.assertEqual(sorted(c['argv'][-1] for c in world.commands('userdel')), ['guest2', 'guest3'])
+
+    def test_remove_extra_accounts_with_none_says_so(self):
+        world = self.installed()
+        self.assertFailed(world.run('uninstall', '--remove-extra-accounts', '--yes'),
+                          'There is no extra account that DosPlex created, so --remove-extra-accounts has nothing to remove.')
+        self.assertTrue((world.tree / 'opt/dosplex/current').is_symlink())
+
+    def test_not_installed_with_kept_extras_the_flags_work_and_the_question_is_asked(self):
+        world = self.quad_world()
+        self.assertOk(world.run('uninstall'))
+        before = world.snapshot(exclude=())
+        result = self.ask(world, '\n')
+        self.assertOk(result)
+        self.assertIn('DosPlex is not installed.', result.out)
+        self.assertIn('These accounts that DosPlex made are still on this device: Guest, guest2, guest3.', result.out)
+        self.assertEqual(world.snapshot(exclude=()), before)
+        result = world.run('uninstall')                       # no terminal: no question
+        self.assertOk(result)
+        self.assertNotIn('Type a number', result.out)
+        self.assertEqual(world.snapshot(exclude=()), before)
+        self.assertOk(world.run('uninstall', '--remove-extra-accounts', '--yes'))
+        self.assertEqual(self.present(world), ['guest'])
+        self.assertOk(world.run('uninstall', '--remove-guest', '--yes'))
+        self.assertEqual(self.present(world), [])
+
+    def test_not_installed_with_one_kept_account_says_which(self):
+        world = self.installed()
+        self.assertOk(world.run('uninstall'))
+        result = self.ask(world, '\n')
+        self.assertOk(result)
+        self.assertIn('The Guest account that DosPlex made is still on this device.', result.out)
+
+    def test_no_terminal_and_no_flag_keeps_everything_without_a_question(self):
+        world = self.quad_world()
+        result = world.run('uninstall')
+        self.assertOk(result)
+        self.assertNotIn('Type a number', result.out)
+        self.assertEqual(world.commands('userdel'), [])
+        self.assertEqual(self.present(world), ['guest', 'guest2', 'guest3'])
+
+    def test_the_account_question_comes_after_the_give_games_back_question(self):
+        world = self.world()
+        self.assertOk(world.install(world.bundle(extra={'bin/dosplex-game-store.py': FAKE_STORE.encode()}), '--no-start'))
+        self.assertEqual(world.state()['game_store'], '/home/dosplex-library')
+        self.assertOk(world.run('start', '--quadplex'))
+        self.assertOk(world.run('stop'))
+        result = self.ask(world, 'yes\n\n')
+        self.assertOk(result)
+        self.assertLess(result.out.index('Give the games back and uninstall?'),
+                        result.out.index('DosPlex made these accounts on this device'))
+        self.assertLess(result.out.index('Type a number'), result.out.index('Uninstalling DosPlex.'))
+        self.assertEqual(self.present(world), ['guest', 'guest2', 'guest3'])
+
+    def test_a_removal_that_an_interruption_left_pending_is_skipped_by_repair_and_the_account_stays_known(self):
+        world = self.quad_world()
+        crashed = world.run('uninstall', '--remove-guest', '--yes', DOSPLEX_TEST_CRASH_AT='uninstall:intent:quad-account:guest3')
+        self.assertFailed(crashed)
+        self.assertOk(world.run('repair'))
+        self.assertEqual(self.present(world), ['guest', 'guest2', 'guest3'])
+        self.assertIn('--remove-extra-accounts', world.run('status').out)
+        self.assertOk(world.run('uninstall', '--remove-extra-accounts', '--yes'))
+        self.assertEqual(self.present(world), ['guest'])
+
+    def test_the_parser_takes_the_options(self):
+        args = dosplex.build_parser().parse_args(['start', '--quadplex'])
+        self.assertTrue(args.quadplex)
+        self.assertFalse(dosplex.build_parser().parse_args(['start']).quadplex)
+
+    def test_every_account_name_comes_from_one_function(self):
+        env = dosplex.Env(self.world().tree)
+        self.assertEqual(dosplex.player_accounts(env), ['deck', 'guest', 'guest2', 'guest3'])
+        self.assertEqual(dosplex.quad_users_for(env, {}), ['guest2', 'guest3'])
+
+    def test_a_second_quadplex_start_reuses_the_accounts_it_made(self):
+        world = self.installed()
+        self.assertOk(world.run('start', '--quadplex'))
+        self.assertOk(world.run('stop'))
+        self.assertOk(world.run('start', '--quadplex'))
+        self.assertEqual(len(world.commands('useradd')), 3)               # guest, guest2, guest3: nothing made twice
+        self.assertEqual([a['origin'] for a in world.state()['quadplex']['accounts']], ['created', 'created'])
+        self.assertOk(world.run('stop'))
+        self.assertOk(world.run('start'))                                 # a normal start is the two-player one
+        self.assertIsNone(world.events('trial.start')[2]['quad_users'])
+
+
+class Players(Base):
+    """players.conf and `dosplex players`: the four accounts, in one place."""
+    CONF = 'etc/dosplex/players.conf'
+
+    def installed(self, conf=None, **options):
+        world = self.world(**options)
+        if conf is not None:
+            world.write(self.CONF, conf)
+        self.assertOk(world.install(world.bundle(), '--no-start'))
+        return world
+
+    def add_account(self, world, name, uid, groups=()):
+        with (world.tree / 'etc/passwd').open('a') as stream:
+            stream.write('%s:x:%d:%d::%s:/bin/bash\n' % (name, uid, uid, '/home/' + name))
+        with (world.tree / 'etc/group').open('a') as stream:
+            stream.write('%s:x:%d:\n' % (name, uid))
+        rows = [line.split(':') for line in (world.tree / 'etc/group').read_text().splitlines()]
+        for group in groups:
+            row = next((r for r in rows if r[0] == group), None)
+            if row is None:
+                rows.append([group, 'x', str(900 + len(rows)), name])
+            else:
+                row[3] = ','.join([m for m in row[3].split(',') if m] + [name])
+        (world.tree / 'etc/group').write_text(''.join(':'.join(r) + '\n' for r in rows))
+        (world.tree / 'home' / name).mkdir(parents=True)
+        (world.tree / 'home' / name).chmod(0o700)          # private, as the check wants
+        shutil.copytree(world.tree / 'home/deck/.local', world.tree / 'home' / name / '.local')   # a Steam it can read
+        world.reset_baseline()
+
+    def test_the_parser_reads_keys_comments_and_blank_lines(self):
+        text = '# the accounts\n\nmain = deck   # the owner\nguest=visitor\n  player4 =  p4_x-1\n'
+        self.assertEqual(dosplex.parse_players_conf(text), {'main': 'deck', 'guest': 'visitor', 'player4': 'p4_x-1'})
+        self.assertEqual(dosplex.parse_players_conf(''), {})
+
+    def test_the_parser_names_the_file_and_the_line_of_every_mistake(self):
+        for text, line, words in (
+                ('main = deck\nowner = x\n', 2, 'unknown key'),
+                ('guest = Bad\n', 1, 'plain Unix account name'),
+                ('guest = a b\n', 1, 'plain Unix account name'),
+                ('guest = ../x\n', 1, 'plain Unix account name'),
+                ('guest = 1abc\n', 1, 'plain Unix account name'),
+                ('guest = \n', 1, 'plain Unix account name'),
+                ('\n\nguest\n', 3, 'expected'),
+                ('guest = a\nguest = b\n', 2, 'set twice'),
+                ('guest = a\nplayer3 = a\n', 2, 'already the account of guest'),
+                ('guest = ' + 'a' * 33 + '\n', 1, 'plain Unix account name')):
+            with self.subTest(text=text):
+                with self.assertRaises(dosplex.ConfigError) as caught:
+                    dosplex.parse_players_conf(text, '/etc/dosplex/players.conf')
+                self.assertIn('/etc/dosplex/players.conf:%d:' % line, str(caught.exception))
+                self.assertIn(words, str(caught.exception))
+
+    def test_defaults_without_a_file_or_a_key(self):
+        world = self.world()
+        env = dosplex.Env(world.tree)
+        self.assertEqual(dosplex.player_accounts(env), ['deck', 'guest', 'guest2', 'guest3'])
+        world.write(self.CONF, 'player3 = carol\n')
+        self.assertEqual(dosplex.player_accounts(env), ['deck', 'guest', 'carol', 'guest3'])
+        world.write(self.CONF, 'guest = guest2\n')          # a name that is another seat's default
+        with self.assertRaises(dosplex.ConfigError):
+            dosplex.player_accounts(env)
+
+    def test_a_bad_file_stops_the_commands_with_its_line(self):
+        world = self.world()
+        world.write(self.CONF, 'main = deck\nbogus = x\n')
+        world.reset_baseline()
+        bundle = world.bundle()
+        result = world.install(bundle, '--no-start')
+        self.assertFailed(result, 'players.conf:2: unknown key')
+        self.assertNothingChanged(world)
+
+    def test_install_refuses_a_missing_main_and_says_where_the_name_comes_from(self):
+        world = self.world()
+        world.write(self.CONF, 'main = nobody\n')
+        world.reset_baseline()
+        result = world.install(world.bundle(), '--no-start')
+        self.assertFailed(result, 'the main account "nobody" does not exist', code=3)
+        self.assertIn('/etc/dosplex/players.conf', result.text)
+        self.assertNothingChanged(world)
+        world = self.world()
+        world.write('etc/passwd', 'root:x:0:0:root:/root:/bin/bash\n')
+        result = world.install(world.bundle(), '--no-start')
+        self.assertFailed(result, 'the main account "deck" does not exist', code=3)
+        self.assertIn('(or is the default)', result.text)
+
+    def test_main_comes_from_the_file_and_is_never_created(self):
+        world = self.world()
+        self.add_account(world, 'owner', 1100)
+        world.write(self.CONF, 'main = owner\n')
+        self.assertOk(world.install(world.bundle(), '--no-start'))
+        self.assertEqual(world.state()['main_user'], 'owner')
+        self.assertEqual([c['argv'][-1] for c in world.commands('useradd')], ['guest'])
+
+    def test_the_hidden_main_user_option_agrees_with_the_file_or_is_refused(self):
+        world = self.world()
+        self.add_account(world, 'owner', 1100)
+        world.write(self.CONF, 'main = owner\n')
+        world.reset_baseline()
+        bundle = world.bundle()
+        result = world.run('install', bundle.path, '--manifest', bundle.sha256, '--no-start', '--main-user', 'deck')
+        self.assertFailed(result, 'disagrees with main = owner')
+        self.assertNothingChanged(world)
+        self.assertOk(world.run('install', bundle.path, '--manifest', bundle.sha256, '--no-start', '--main-user', 'owner'))
+        world = self.world()
+        self.assertOk(world.run('install', bundle.path, '--manifest', bundle.sha256, '--no-start', '--main-user', 'deck'))
+
+    def test_guest_gets_the_configured_name(self):
+        world = self.installed('guest = visitor\n')
+        self.assertEqual([c['argv'][-1] for c in world.commands('useradd')], ['visitor'])
+        self.assertEqual(world.state()['guest']['user'], 'visitor')
+        self.assertEqual(stat.S_IMODE(os.lstat(world.tree / 'home/visitor').st_mode), 0o700)
+        self.assertOk(world.run('start'))
+        self.assertEqual(world.events('trial.start')[0]['guest_user'], 'visitor')
+        self.assertOk(world.run('stop'))
+        self.assertOk(world.run('uninstall', '--remove-guest', '--yes'))
+        self.assertNotIn('visitor', world.users()[0])
+        self.assertFalse((world.tree / 'home/visitor').exists())
+
+    def test_start_refuses_a_guest_that_changed_after_the_install(self):
+        world = self.installed()
+        world.write(self.CONF, 'guest = visitor\n')
+        result = world.run('start')
+        self.assertFailed(result, 'this install was made for guest')
+        self.assertIn('uninstall', result.text)
+        self.assertEqual(world.events('trial.start'), [])
+        self.assertEqual([c['argv'][-1] for c in world.commands('useradd')], ['guest'])
+        world.write(self.CONF, 'guest = guest\n')
+        self.assertOk(world.run('start'))
+
+    def test_quadplex_uses_the_configured_names_and_creates_them_on_the_first_quad_start_only(self):
+        world = self.installed('player3 = carol\nplayer4 = dave\n')
+        self.assertEqual([c['argv'][-1] for c in world.commands('useradd')], ['guest'])
+        self.assertOk(world.run('start', '--quadplex'))
+        self.assertEqual(world.events('trial.start')[0]['quad_users'], ['carol', 'dave'])
+        self.assertEqual([c['argv'][-1] for c in world.commands('useradd')], ['guest', 'carol', 'dave'])
+        self.assertEqual(world.state()['quadplex']['users'], ['carol', 'dave'])
+
+    def test_players_shows_the_four_seats(self):
+        world = self.installed('player3 = carol\n')
+        result = world.run('players')
+        self.assertOk(result)
+        for words in ('main', 'deck', 'exists, not created by DosPlex', 'guest', 'exists, created by DosPlex',
+                      'carol', 'does not exist yet', 'guest3', '(from the file)', '(default)'):
+            self.assertIn(words, result.out)
+        self.assertOk(world.run('start', '--quadplex'))
+        self.assertOk(world.run('stop'))
+        out = world.run('players').out
+        self.assertEqual(out.count('created by DosPlex') - out.count('not created by DosPlex'), 3)
+        self.assertFailed(world.run('players', root=False), 'root')
+        self.assertFailed(world.run('players', 'frobnicate'), code=2)
+
+    def test_players_set_validates_and_rewrites_the_file_keeping_comments(self):
+        world = self.world()
+        self.add_account(world, 'owner', 1100)
+        world.write(self.CONF, '# my machine\nguest = visitor  # the sofa\n')
+        self.assertOk(world.run('players', 'set', 'player3=carol', 'guest=friend', 'main=owner'))
+        self.assertEqual((world.tree / self.CONF).read_text(),
+                         '# my machine\nguest = friend  # the sofa\nplayer3 = carol\nmain = owner\n')
+        self.assertEqual(oct(os.stat(world.tree / self.CONF).st_mode & 0o777), '0o644')
+        self.assertEqual(dosplex.player_accounts(dosplex.Env(world.tree)), ['owner', 'friend', 'carol', 'guest3'])
+        world = self.world()
+        self.assertOk(world.run('players', 'set', 'player4=dave'))                # no file yet
+        self.assertIn('player4 = dave', (world.tree / self.CONF).read_text())
+
+    def test_players_set_refuses_what_it_cannot_stand_behind(self):
+        world = self.world()
+        self.add_account(world, 'audioman', 1200, groups=('audio',))
+        self.add_account(world, 'low', 500)
+        before = world.snapshot(exclude=())
+        for arguments, text in ((('main=ghost',), 'does not exist'), (('guest=deck',), 'must be different'),
+                                (('player3=player3x', 'player4=player3x'), 'must be different'),
+                                (('guest=audioman',), 'audio group'), (('player3=BAD',), 'plain Unix'),
+                                (('player3',), 'key=name'), (('colour=red',), 'key=name'),
+                                (('guest=a', 'guest=b'), 'twice'), ((), 'at least one')):
+            with self.subTest(arguments=arguments):
+                self.assertFailed(world.run('players', 'set', *arguments), text)
+                self.assertEqual(world.snapshot(exclude=()), before)
+
+    def test_players_set_refuses_while_dosplex_runs(self):
+        world = self.installed()
+        self.assertOk(world.run('start'))
+        before = world.snapshot(exclude=())
+        self.assertFailed(world.run('players', 'set', 'player3=carol'), 'DosPlex is running')
+        self.assertEqual(world.snapshot(exclude=()), before)
+
+
 class LibraryEntry(Base):
     """The "DosPlex" entry for Steam's library and the service behind it (ADR-026): what an install leaves so that a
     person with a controller can start DosPlex, and what takes it away again."""
@@ -6105,6 +7159,30 @@ class LibraryEntry(Base):
         for name in ('dosplex-start-service.py', 'dosplex-start-client.py'):
             self.assertTrue((world.tree / 'opt/dosplex/current/libexec' / name).is_file(), name)
 
+    def test_an_install_puts_right_the_activity_an_older_desktop_overwrote_and_says_so_once(self):
+        world = self.world()
+        helper = (ROOT / 'packaging/steamos/dosplex-desktop-environment.py').read_bytes()
+        home = world.tree / 'home/deck'
+        (home / '.config').mkdir(parents=True, exist_ok=True)
+        (home / '.local/state').mkdir(parents=True, exist_ok=True)
+        (home / '.config/kactivitymanagerdrc').write_text('[activities]\n54d9=Default\n')
+        state = home / '.local/state/kactivitymanagerdstaterc'
+        state.write_text('[main]\ncurrentActivity=2b90\n')
+        sentence = ("KDE's current desktop activity was reset for deck (the desktop inside an older DosPlex had "
+                    "overwritten it).")
+        bundle = world.bundle(extra={'libexec/dosplex-desktop-environment.py': helper})
+        first = world.install(bundle, '--no-start', **self.ON)
+        self.assertOk(first)
+        self.assertEqual(first.out.count(sentence), 1, first.text)
+        self.assertEqual(state.read_text(), '[main]\ncurrentActivity=54d9\n')
+        before = state.stat()
+        second = world.install(bundle, '--no-start', **self.ON)
+        self.assertOk(second)
+        self.assertNotIn('KDE', second.text)
+        after = state.stat()
+        self.assertEqual((after.st_ino, after.st_mtime_ns), (before.st_ino, before.st_mtime_ns))
+        self.assertEqual(state.read_text(), '[main]\ncurrentActivity=54d9\n')
+
     def test_a_second_install_changes_nothing_and_writes_no_second_journal(self):
         world = self.installed()
         before = sorted(world.journal())
@@ -6148,6 +7226,71 @@ class LibraryEntry(Base):
         self.assertOk(world.run('entry', 'off'))
         self.assertEqual((world.tree / self.DESKTOP).read_text(), mine)
         self.assertFalse(os.path.lexists(world.tree / self.SOCKET))
+
+    RETURN = 'home/deck/.local/share/applications/org.dosplex.ReturnToGamingMode.desktop'
+    SKEL = 'etc/skel/Desktop/Return.desktop'
+    RETURN_TEXT = """[Desktop Entry]
+Type=Application
+Name=Return to Gaming Mode
+Comment=Leave the desktop and go back to Steam's Gaming Mode
+Exec=/usr/bin/python3 /opt/dosplex/current/bin/dosplex-setup --return-to-gaming
+Icon=%s
+Terminal=false
+Categories=System;
+StartupNotify=false
+"""
+
+    def with_skel(self, icon_line='Icon=steamos-return', **options):
+        world = self.world(**options)
+        skel = world.tree / self.SKEL
+        skel.parent.mkdir(parents=True, exist_ok=True)
+        skel.write_text('[Desktop Entry]\nName=Return to Gaming Mode\nExec=steamos-session-select gamescope\n%s\n' % icon_line)
+        self.assertOk(world.install(world.bundle(), '--no-start', **self.ON))
+        return world
+
+    def test_the_return_entry_is_written_with_steamoss_icon_when_steamos_has_the_shortcut(self):
+        world = self.with_skel()
+        path = world.tree / self.RETURN
+        self.assertEqual(path.read_text(), self.RETURN_TEXT % 'steamos-return')
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o644)
+
+    def test_no_return_entry_without_steamoss_shortcut_and_status_says_nothing_of_it(self):
+        world = self.installed()
+        self.assertFalse(os.path.lexists(world.tree / self.RETURN))
+        self.assertRegex(world.run('entry', 'status').out.strip(), r"^Start from Steam's library: ready, not yet added")
+
+    def test_an_unsafe_icon_in_steamoss_shortcut_falls_back_to_dosplexs_icon(self):
+        for line in ('Icon=../../etc/passwd', 'Icon=/usr/share/x.png', 'Icon=' + 'a' * 65, 'Icon=', 'Name=no icon'):
+            world = self.with_skel(line)
+            self.assertEqual((world.tree / self.RETURN).read_text(),
+                             self.RETURN_TEXT % '/opt/dosplex/current/share/dosplex/icons/dosplex.png', line)
+
+    def test_the_return_entry_goes_with_off_comes_back_with_on_and_goes_with_an_uninstall(self):
+        world = self.with_skel()
+        path = world.tree / self.RETURN
+        self.assertOk(world.run('entry', 'off'))
+        self.assertFalse(os.path.lexists(path))
+        self.assertOk(world.run('entry', 'on'))
+        self.assertEqual(path.read_text(), self.RETURN_TEXT % 'steamos-return')
+        path.unlink()                                                   # an update from before it existed
+        self.assertOk(world.run('entry', 'on'))
+        self.assertEqual(path.read_text(), self.RETURN_TEXT % 'steamos-return')
+        self.assertOk(world.run('uninstall'))
+        self.assertFalse(os.path.lexists(path))
+        self.assertFalse((world.tree / 'home/deck/.local/share/applications').exists())
+
+    def test_an_install_over_an_install_repairs_a_stale_return_entry_and_leaves_a_foreign_one(self):
+        world = self.with_skel()
+        path = world.tree / self.RETURN
+        path.write_text(self.RETURN_TEXT % '/opt/dosplex/current/share/dosplex/icons/dosplex.png')
+        self.assertOk(world.install(world.bundle(), '--no-start', **self.ON))
+        self.assertEqual(path.read_text(), self.RETURN_TEXT % 'steamos-return')     # an icon of ours that went stale
+        mine = '[Desktop Entry]\nName=Return, my way\nExec=/bin/true\n'
+        path.write_text(mine)
+        self.assertOk(world.install(world.bundle(), '--no-start', **self.ON))
+        self.assertEqual(path.read_text(), mine)
+        self.assertOk(world.run('entry', 'off'))
+        self.assertEqual(path.read_text(), mine)
 
     def test_a_unit_file_that_is_not_dosplexs_is_not_overwritten(self):
         world = self.world()
@@ -6400,6 +7543,7 @@ class LibraryEntry(Base):
         world = self.world()
         self.steam_running(world)
         world.write(self.SHORTCUTS, 'x dosplex-start-client.py x')
+        world.write(self.SHORTCUTS.replace('shortcuts', 'localconfig'), '')
         result = world.install(world.bundle(), '--no-start', **self.ON)
         self.assertOk(result)
         self.assertIn(self.IN_LIBRARY, result.out)
@@ -6463,6 +7607,106 @@ class LibraryEntry(Base):
         self.assertIn("ready, in Steam's library", world.run('entry', 'status').out)
         self.assertOk(world.run('entry', 'on'))                     # already there: not asked again
         self.assertEqual(len(self.added(world)), 1)
+
+    STEAM = 'home/deck/.local/share/Steam/'
+    ELSEWHERE = ('ready, not in the library of the Steam account in use; run: sudo /opt/dosplex/bin/dosplex entry on')
+
+    def steam_account(self, world, number, entry=False, age=0):
+        """A userdata folder: its localconfig.vdf is `age` seconds old, shortcuts.vdf lists DosPlex when `entry`."""
+        config = self.STEAM + 'userdata/%s/config/' % number
+        world.write(config + 'localconfig.vdf', '')
+        stamp = time.time() - age
+        os.utime(world.tree / config / 'localconfig.vdf', (stamp, stamp))
+        if entry:
+            world.write(config + 'shortcuts.vdf', 'x dosplex-start-client.py x')
+
+    def login_users(self, world, current, others=(), key='MostRecent'):
+        base = 76561197960265728
+        text = '"users"\n{\n'
+        for number in others:
+            text += '\t"%d"\n\t{\n\t\t"AccountName"\t\t"x"\n\t\t"%s"\t\t"0"\n\t}\n' % (base + number, key)
+        if current is not None:
+            text += '\t"%d"\n\t{\n\t\t"AccountName"\t\t"y"\n\t\t"%s"\t\t"1"\n\t}\n' % (base + current, key)
+        world.write(self.STEAM + 'config/loginusers.vdf', text + '}\n')
+
+    def has_entry(self, world, number):
+        path = world.tree / self.STEAM / 'userdata' / str(number) / 'config/shortcuts.vdf'
+        return path.is_file() and b'dosplex-start-client.py' in path.read_bytes()
+
+    def test_an_entry_in_another_account_does_not_count_the_marked_account_gets_it(self):
+        for case in ('marked', 'newest'):
+            with self.subTest(case):
+                world = self.world()
+                self.steam_running(world)
+                self.steam_account(world, 1111, entry=True, age=7 * 86400)
+                self.steam_account(world, 2222, age=0 if case == 'marked' else 10)
+                self.steam_account(world, 3333, age=3600)
+                if case == 'marked':
+                    self.login_users(world, 2222, others=(1111, 3333))
+                    self.steam_account(world, 2222, age=99999)      # the file, not the clock, names it
+                result = world.install(world.bundle(), '--no-start', **self.ON)
+                self.assertOk(result)
+                self.assertIn(self.IN_LIBRARY, result.out)
+                self.assertEqual(self.added(world), [[str(world.tree / self.DESKTOP)]])
+                self.assertTrue(self.has_entry(world, 2222))
+                self.assertFalse(self.has_entry(world, 3333))
+                self.assertIn("ready, in Steam's library", world.run('entry', 'status').out)
+
+    def test_status_says_when_only_another_account_has_the_entry(self):
+        world = self.installed()
+        self.steam_account(world, 1111, entry=True, age=7 * 86400)
+        self.steam_account(world, 2222)
+        self.login_users(world, 2222, others=(1111,))
+        self.assertEqual(world.run('entry', 'status').out.strip(), "Start from Steam's library: " + self.ELSEWHERE)
+        self.assertIn("Start from Steam's library: " + self.ELSEWHERE, world.run('status').out)
+        self.login_users(world, 1111, others=(2222,))
+        self.assertEqual(world.run('entry', 'status').out.strip(), "Start from Steam's library: ready, in Steam's library")
+        self.assertIn("Start from Steam's library: ready, in Steam's library", world.run('status').out)
+
+    def test_one_account_with_the_entry_changes_nothing(self):
+        world = self.world()
+        self.steam_running(world)
+        self.steam_account(world, 1111, entry=True)
+        result = world.install(world.bundle(), '--no-start', **self.ON)
+        self.assertOk(result)
+        self.assertIn(self.IN_LIBRARY, result.out)
+        self.assertEqual(self.added(world), [])
+        self.assertEqual(world.run('entry', 'status').out.strip(), "Start from Steam's library: ready, in Steam's library")
+
+    def test_no_userdata_folder_is_no_account_in_use(self):
+        world = self.world()
+        self.steam_running(world)
+        (world.fake / 'add-nothing').write_text('')
+        result = world.install(world.bundle(), '--no-start', **self.ON, **self.SLOW)
+        self.assertOk(result)
+        self.assertIn("DosPlex could not be added to Steam's library by itself (", result.out)
+        self.assertIn('not yet added', world.run('entry', 'status').out)
+
+    def test_a_link_in_place_of_a_folder_or_of_loginusers_is_not_followed(self):
+        for what in ('folder', 'loginusers'):
+            with self.subTest(what):
+                world = self.installed()
+                elsewhere = world.tree / 'elsewhere'
+                self.steam_account(world, 1111)
+                if what == 'folder':
+                    # the account in use is a link to a folder that has the entry
+                    (elsewhere / 'config').mkdir(parents=True)
+                    (elsewhere / 'config/shortcuts.vdf').write_text('x dosplex-start-client.py')
+                    (elsewhere / 'config/localconfig.vdf').write_text('')
+                    (world.tree / self.STEAM / 'userdata/2222').symlink_to(elsewhere)
+                    self.steam_account(world, 1111, age=7 * 86400)
+                    self.login_users(world, 2222, others=(1111,))
+                else:
+                    # a link to a file that marks 1111 as the account in use; 1111 has the entry
+                    self.steam_account(world, 1111, entry=True, age=7 * 86400)
+                    self.steam_account(world, 2222)
+                    elsewhere.mkdir()
+                    (elsewhere / 'loginusers.vdf').write_text(
+                        '"users"\n{\n"%d"\n{\n"MostRecent"\t"1"\n}\n}\n' % (76561197960265728 + 1111))
+                    (world.tree / self.STEAM / 'config').mkdir(parents=True, exist_ok=True)
+                    (world.tree / self.STEAM / 'config/loginusers.vdf').symlink_to(elsewhere / 'loginusers.vdf')
+                text = world.run('entry', 'status').out
+                self.assertNotIn("ready, in Steam's library", text)
 
     def test_the_policy_runs_the_add_tool_only_for_the_one_entry_and_never_as_root(self):
         world = self.world()

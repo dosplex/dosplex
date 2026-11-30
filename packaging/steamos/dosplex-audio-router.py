@@ -26,6 +26,10 @@ STATE_PATH = Path(os.environ.get("DOSPLEX_AUDIO_STATE", "/run/dosplex/audio-rout
 PERSIST_PATH = Path(os.environ.get("DOSPLEX_AUDIO_PERSIST", "/var/lib/dosplex/audio.json"))
 LEGACY_STATE_PATH = Path(os.environ.get("DOSPLEX_AUDIO_LEGACY_STATE", "/run/dosplex/audio-routes.json"))
 PERSIST_SCHEMA = 1
+# Which side each pad with its own sound card belongs to ({USB device sysfs path: side}), written by native-pads.py in
+# the trial's root, next to the routes (STATE_PATH). None: that place; a path: tests.
+PAD_SOUND_PATH = None
+SYS_ROOT = Path(os.environ.get("DOSPLEX_SYS_ROOT", "/sys"))
 SERVER_USER = os.environ.get("DOSPLEX_AUDIO_SERVER_USER", "deck")
 TCP_MODULE = "module-native-protocol-tcp"
 TCP_ARGS = "listen=127.0.0.1 auth-ip-acl=127.0.0.1"
@@ -130,6 +134,8 @@ def load_side_owner(side):
             return os.environ.get("DOSPLEX_LEFT_USER", "deck")
         if side == "right":
             return os.environ.get("DOSPLEX_RIGHT_USER", "guest")
+        if side in QUAD_ONLY_SIDES:   # QuadPlex (experimental): the compositor's own names for the two extra accounts
+            return os.environ.get("DOSPLEX_" + side.upper() + "_USER") or None
         return None
     return state.get("owner") or state.get("username") or state.get("user")
 
@@ -219,7 +225,28 @@ def audio_icon(props, name, description):
     return "speaker"
 
 
-SIDES = ("left", "right")
+# QuadPlex (experimental) adds side3 and side4 (bottom left, bottom right). The router knows it is in QuadPlex from its
+# environment: DOSPLEX_SIDE3_USER, which the compositor and the retained audio trial give it. Without that, nothing
+# differs from the two-player router: two sides, protocol DOSPLEX_AUDIO_3.
+QUAD_ONLY_SIDES = ("side3", "side4")
+TWO_SIDES = ("left", "right")
+
+
+def quadplex():
+    return bool(os.environ.get("DOSPLEX_SIDE3_USER"))
+
+
+SIDES = (*TWO_SIDES, *QUAD_ONLY_SIDES) if quadplex() else TWO_SIDES
+
+
+def enable_quadplex():
+    """Make this process a QuadPlex router (a tool that was started without the environment, for example the retained
+    audio trial, which reads the accounts from its transaction)."""
+    global SIDES
+    SIDES = (*TWO_SIDES, *QUAD_ONLY_SIDES)
+
+
+GUEST_ROLE_SIDES = ("right", *QUAD_ONLY_SIDES)   # the sides whose Steam gets a private endpoint (the ones in SIDES)
 KINDS = ("output", "input")
 SEPARATION_GAINS = {"gentle": .25, "balanced": .125, "strong": .0625}
 
@@ -277,6 +304,68 @@ def parse_routes(data):
     return routes
 
 
+def read_pad_sound():
+    """{USB device path: side} of the gamepads that have an owner now, or {} (no file, or one that is not understood)."""
+    try:
+        data = json.loads((PAD_SOUND_PATH or STATE_PATH.parent / "pad-sound.json").read_text())
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {path: side for path, side in data.items() if isinstance(path, str) and side in SIDES}
+
+
+def sound_card_path(props):
+    """The sysfs path (without /sys) of the ALSA card behind a sink or source, or None: the node's own sysfs.path,
+    else the card number resolved in /sys/class/sound. Names and descriptions are never used."""
+    path = props.get("sysfs.path")
+    if isinstance(path, str) and path.startswith("/devices/"):
+        return path
+    card = props.get("alsa.card")
+    if isinstance(card, str) and card.isdigit():
+        try:
+            real = (SYS_ROOT / "class/sound" / f"card{card}").resolve(strict=True)
+            return "/" + str(real.relative_to(SYS_ROOT.resolve()))
+        except (OSError, ValueError):
+            return None
+    return None
+
+
+def pad_sound_nodes(kind, nodes, owners):
+    """{node name: side} of the sinks or sources that are the sound card of a gamepad that has an owner: the card is
+    another interface of the same USB device as the pad."""
+    found = {}
+    for device in physical_nodes(kind, nodes):
+        path = sound_card_path(device.get("properties", {}))
+        for usb, side in owners.items():
+            if path and (path == usb or path.startswith(usb + "/")):
+                found[device["name"]] = side
+    return found
+
+
+def with_pad_sound(routes, sinks, sources, owners=None):
+    """The routes as they are in effect: a pad's sound card belongs to the pad's owner. Its output replaces the owner's
+    (and leaves the shared mix), its microphone is the owner's when the owner has none of their own, and the other
+    side cannot keep it. The stored routes are not touched, so the side's own choice is back when the pad leaves
+    or moves on."""
+    owners = read_pad_sound() if owners is None else owners
+    if not owners:
+        return routes
+    effective = copy.deepcopy(routes)
+    for kind, nodes in (("output", sinks), ("input", sources)):
+        owned = pad_sound_nodes("sinks" if kind == "output" else "sources", nodes, owners)
+        for name, owner in owned.items():
+            for side in SIDES:
+                if side != owner and effective[side][kind] == name:
+                    effective[side][kind] = None
+        for name, owner in owned.items():
+            if kind == "output":
+                effective[owner]["output"], effective[owner]["shared"] = name, False
+            elif effective[owner]["input"] is None:
+                effective[owner]["input"] = name
+    return effective
+
+
 def display_state():
     path = Path(os.environ.get("DOSPLEX_STATE_PATH", "/run/dosplex/state.json"))
     try:
@@ -290,18 +379,47 @@ def shared_target(routes, side):
     return shared["output"] if shared["mode"] != "off" and routes[side]["shared"] else None
 
 
+def mix_members(routes):
+    """How many sides play in the shared mix now."""
+    return sum(1 for name in SIDES if routes[name]["shared"]) if routes["shared"]["mode"] != "off" else 0
+
+
+def screen_columns(state):
+    """{side: "left" or "right"} for the sides that stand in a left and a right column of the screen, or {} when the
+    layout has no such split (Main alone, one player full screen, side by side top and bottom).
+
+    Two players side by side (layout vertical) are the left and the right column. In QuadPlex (layout quad) the
+    columns are the left one (Main and Player 3) and the right one (Guest and Player 4), told by each side's region x."""
+    layout = state.get("layout")
+    names = TWO_SIDES if layout == "vertical" else SIDES if layout == "quad" else ()
+    xs = {name: state.get(name, {}).get("x") for name in names}
+    if not xs or any(type(x) is not int for x in xs.values()) or len(set(xs.values())) < 2:
+        return {}
+    left_x, right_x = min(xs.values()), max(xs.values())
+    return {name: "left" if x == left_x else "right" if x == right_x else None for name, x in xs.items()}
+
+
 def shared_gains(routes, side):
-    # Linear amplitude, not Pulse's cubic user-volume scale. Never amplify:
-    # two coherent full-scale participants have at most unity combined gain.
-    state = display_state()
-    if routes["shared"]["mode"] == "separated" and state.get("layout") == "vertical":
-        a, b = state.get("left", {}), state.get("right", {})
-        if isinstance(a.get("x"), int) and isinstance(b.get("x"), int) and a["x"] != b["x"]:
-            physical_left = "left" if a["x"] < b["x"] else "right"
-            quieter = SEPARATION_GAINS[routes["shared"].get("separation", "balanced")]
-            return (.5, quieter) if side == physical_left else (quieter, .5)
-    # Horizontal/single/unknown placement has no meaningful left/right split.
-    return (.5, .5)
+    # Linear amplitude, not Pulse's cubic user-volume scale. Never amplify: the gains that play on one channel add
+    # up to at most unity, whoever is in the mix. Two members get .5 each, as they always did, so a single member
+    # is not quieter than before; with three or four members each gets 1/members (a full mix of four players at .5
+    # each could add up to twice full scale).
+    # Positioned stereo pans by screen column: a member in the left column plays loud on the left channel and
+    # quieter on the right, a member in the right column the other way round (the quieter gain is the loud one
+    # scaled by the chosen separation). A member whose column is not known (no split layout) plays equally on both.
+    loud = min(.5, 1 / max(1, mix_members(routes)))
+    if routes["shared"]["mode"] == "separated":
+        column = screen_columns(display_state()).get(side)
+        if column:
+            quieter = loud * 2 * SEPARATION_GAINS[routes["shared"].get("separation", "balanced")]
+            return (loud, quieter) if column == "left" else (quieter, loud)
+    return (loud, loud)
+
+
+def positioned(routes):
+    """Whether Positioned stereo is really panning now (it is not in a layout with no left and right column)."""
+    return routes["shared"]["mode"] == "separated" and any(
+        len(set(shared_gains(routes, name))) > 1 for name in SIDES)
 
 
 UNITY_VOLUME = 65536
@@ -392,6 +510,8 @@ def routes_from_document(document):
     data = {}
     for side in SIDES:
         entry = sides.get(side)
+        if entry is None and side in QUAD_ONLY_SIDES:
+            entry = {}   # (a file from a two-player run has no side3 and side4)
         if not isinstance(entry, dict):
             raise ValueError("Invalid persisted side")
         claim = entry.get("output")
@@ -704,6 +824,7 @@ def ensure_loopbacks(routes=None, monitor=None):
     muted or corked, and to leave a loopback that would not link alone for a while."""
     routes = load_routes() if routes is None else routes
     sinks, sources = query("sinks"), query("sources")
+    routes = with_pad_sound(routes, sinks, sources)
     available = {"output": {d["id"] for d in list_devices("sinks", sinks)},
                  "input": {d["id"] for d in list_devices("sources", sources)}}
     nodes = {"sinks": {n["name"]: n["index"] for n in sinks},
@@ -1193,19 +1314,39 @@ class GuestEndpoint:
                 process.wait()
 
 
-def guest_endpoint_from_environment():
-    """The Guest endpoint the environment asks for, or None. DOSPLEX_GUEST_AUDIO_DIR
-    switches it on, so only an audio service that is meant to provide it does."""
-    directory = os.environ.get("DOSPLEX_GUEST_AUDIO_DIR", "")
-    if not directory:
+ENDPOINT_DIRECTORY_VARIABLES = {"right": "DOSPLEX_GUEST_AUDIO_DIR", "side3": "DOSPLEX_SIDE3_AUDIO_DIR",
+                                "side4": "DOSPLEX_SIDE4_AUDIO_DIR"}
+
+
+def guest_endpoint_from_environment(side=GUEST_SIDE):
+    """The endpoint of a guest-role side that the environment asks for, or None. DOSPLEX_GUEST_AUDIO_DIR (Guest) and, in
+    QuadPlex, DOSPLEX_SIDE3_AUDIO_DIR and DOSPLEX_SIDE4_AUDIO_DIR switch it on, so only an audio service that is meant to
+    provide it does."""
+    directory = os.environ.get(ENDPOINT_DIRECTORY_VARIABLES[side], "")
+    if not directory or side not in SIDES:
         return None
     owner = None
     if os.geteuid() == 0:
-        owner = pwd.getpwnam(load_side_owner(GUEST_SIDE) or "guest")
-    return GuestEndpoint(Path(directory),
+        owner = pwd.getpwnam(load_side_owner(side) or "guest")
+    return GuestEndpoint(Path(directory), side=side,
                          upstream=os.environ.get("DOSPLEX_GUEST_AUDIO_UPSTREAM", GUEST_UPSTREAM),
                          latency_ms=int(os.environ.get("DOSPLEX_GUEST_AUDIO_LATENCY_MS", GUEST_LATENCY_MS)),
                          owner=owner)
+
+
+def guest_endpoints_from_environment():
+    """Every endpoint the environment asks for: {side: GuestEndpoint}, Guest's first. One that cannot be made is said
+    and left out, so the others still run."""
+    found = {}
+    for side in (name for name in GUEST_ROLE_SIDES if name in SIDES):
+        try:
+            endpoint = guest_endpoint_from_environment() if side == GUEST_SIDE else guest_endpoint_from_environment(side)
+        except (KeyError, ValueError, OSError) as error:
+            say(("Guest" if side == GUEST_SIDE else side) + f" endpoint is not available: {error}")
+            continue
+        if endpoint:
+            found[side] = endpoint
+    return found
 
 
 def ensure_shared_audio(monitor=None):
@@ -1227,14 +1368,11 @@ def ensure_shared_audio(monitor=None):
 
 def monitor_shared_audio(monitor=None):
     """Keep the audio graph as the routes say, once a second. Every change is said in one line, and a
-    failure that goes on is said once a minute (see Monitor)."""
+    failure that goes on is said once a minute (see Monitor). Each guest-role side that has an endpoint
+    directory (Guest's, and in QuadPlex Player 3's and Player 4's) is kept running too."""
     monitor = monitor or Monitor()
-    try:
-        endpoint = guest_endpoint_from_environment()
-    except (KeyError, ValueError, OSError) as error:
-        endpoint = None
-        say(f"Guest endpoint is not available: {error}")
-    if endpoint:
+    endpoints = guest_endpoints_from_environment()
+    if endpoints:
         # Stop the endpoint's processes with the monitor, not after a kill.
         signal.signal(signal.SIGTERM, lambda _signum, _frame: sys.exit(0))
     try:
@@ -1244,15 +1382,16 @@ def monitor_shared_audio(monitor=None):
                 monitor.recovered("audio")
             except (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired) as error:
                 monitor.failure("audio", error)
-            if endpoint:
+            for side, endpoint in endpoints.items():
+                label = "guest endpoint" if side == GUEST_SIDE else side + " endpoint"
                 try:
                     endpoint.ensure()
-                    monitor.recovered("guest endpoint")
+                    monitor.recovered(label)
                 except (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired) as error:
-                    monitor.failure("guest endpoint", f"Guest endpoint: {error}")
+                    monitor.failure(label, f"{'Guest' if side == GUEST_SIDE else side} endpoint: {error}")
             time.sleep(1)
     finally:
-        if endpoint:
+        for endpoint in endpoints.values():
             endpoint.stop()
 
 
@@ -1271,14 +1410,17 @@ def assign_audio(side, device, kind="output"):
                     routes[name][kind] = None
         else:
             if target is not None:
-                choices = list_devices("sinks" if kind == "output" else "sources")
+                nodes = query("sinks" if kind == "output" else "sources")
+                choices = list_devices("sinks" if kind == "output" else "sources", nodes)
+                owner = pad_sound_nodes("sinks" if kind == "output" else "sources", nodes, read_pad_sound()).get(target)
+                if owner and owner != side:
+                    raise ValueError("This is the sound card of the other player's controller")
                 if target not in {d["id"] for d in choices}:
                     raise ValueError("Audio device is unavailable")
                 if kind == "output" and routes["shared"]["mode"] != "off" and routes["shared"]["output"] == target:
                     raise ValueError("This output is shared; join shared speakers instead")
-                other = "right" if side == "left" else "left"
-                if routes[other][kind] == target:
-                    raise ValueError("Device belongs to the other side; release it there first")
+                if any(routes[other][kind] == target for other in SIDES if other != side):
+                    raise ValueError("Device belongs to another side; release it there first")
             if kind == "output" and routes[side][kind] != target:
                 # Claiming or releasing an output of their own ends the player's opt-out.
                 routes[side]["opted_out"] = False
@@ -1323,9 +1465,8 @@ def change_mix(side, action):
                 target = routes["shared"]["output"] if routes["shared"]["mode"] != "off" else routes[side]["output"]
                 if target not in {d["id"] for d in list_sinks()}:
                     raise ValueError("Claim an output first, then choose a shared mix")
-                other = "right" if side == "left" else "left"
-                if routes[other]["output"] == target and not routes[other]["shared"]:
-                    raise ValueError("The other player owns that output")
+                if any(routes[other]["output"] == target and not routes[other]["shared"] for other in SIDES if other != side):
+                    raise ValueError("Another player owns that output")
                 routes["shared"].update(mode="separated" if action in SEPARATION_GAINS else action, output=target)
                 if action in SEPARATION_GAINS:
                     routes["shared"]["separation"] = action
@@ -1354,8 +1495,9 @@ def change_mix(side, action):
 
 
 def status():
-    routes = load_routes()
-    devices = {"output": list_sinks(), "input": list_devices("sources")}
+    sinks, sources = query("sinks"), query("sources")
+    routes = with_pad_sound(load_routes(), sinks, sources)
+    devices = {"output": list_devices("sinks", sinks), "input": list_devices("sources", sources)}
     result = {"routes": routes, "devices": devices, "sides": {}}
     for side in SIDES:
         result["sides"][side] = {}
@@ -1371,7 +1513,10 @@ def status():
 
 def overlay_snapshot(side=None, kind=None, device=None):
     """Bounded tab-separated UI protocol; hex fields preserve IDs without quoting."""
-    lines = ["DOSPLEX_AUDIO_3"]
+    # Version 3 has two sides. In QuadPlex it is DOSPLEX_AUDIO_4: the same lines, but the members field of M has four
+    # characters (left, right, side3, side4) and S and D lines may name side3 and side4.
+    version = "DOSPLEX_AUDIO_4" if len(SIDES) > 2 else "DOSPLEX_AUDIO_3"
+    lines = [version]
     def encoded(value):
         text = str(value)
         if len(text.encode("utf-8")) >= 256:
@@ -1386,7 +1531,7 @@ def overlay_snapshot(side=None, kind=None, device=None):
         current = status()
         shared = current["routes"]["shared"]
         members = "".join("1" if current["routes"][s]["shared"] else "0" for s in SIDES)
-        effective = "separated" if shared["mode"] == "separated" and shared_gains(current["routes"], "left") != (.5, .5) else "full"
+        effective = "separated" if positioned(current["routes"]) else "full"
         lines.append(f"M\t{shared['mode']}\t{members}\t{encoded(shared['output'] or '')}\t{effective}")
         lines.append(f"P\t{shared['separation']}\t-\t-\t-")
         for current_side in SIDES:
@@ -1402,7 +1547,7 @@ def overlay_snapshot(side=None, kind=None, device=None):
     except (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired) as error:
         # Keep errors bounded and encoded; never let device text become commands.
         message = str(error).encode("utf-8")[:240].decode("utf-8", errors="ignore")
-        lines = ["DOSPLEX_AUDIO_3", "E\t" + encoded(message)]
+        lines = [version, "E\t" + encoded(message)]
     return "\n".join(lines) + "\nEND\n"
 
 
@@ -1420,7 +1565,7 @@ def main():
     guest_check.add_argument("--side", choices=SIDES, default=GUEST_SIDE)
     assign = sub.add_parser("assign")
     assign.add_argument("sink")
-    assign.add_argument("side", choices=("left", "right", "free"))
+    assign.add_argument("side", choices=(*SIDES, "free"))
     assign.add_argument("--kind", choices=KINDS, default="output")
     overlay = sub.add_parser("overlay")
     overlay.add_argument("side", nargs="?", choices=SIDES)

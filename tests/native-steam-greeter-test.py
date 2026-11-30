@@ -22,6 +22,7 @@ code = r'''
 #include <xkbcommon/xkbcommon.h>
 #include <xkbcommon/xkbcommon-keysyms.h>
 #define SIDE_LEFT 0
+#define SIDE_RIGHT 1
 #define SIDE_GREETER 0
 #define SIDE_CLAIMED 1
 #define BTN_LEFT 272
@@ -36,6 +37,8 @@ struct wlr_box { int x, y, width, height; };
 struct side_ctx { struct compositor *comp; int id, state, width, focused, num_regions;
     void *auth; bool launch_pending, auth_error, recovery_required; struct ui_region regions[3]; char username[64], password[64]; };
 struct compositor { struct side_ctx left, right; };
+static bool side_id_is_extra(int id) { return id >= 2; }
+static const char *side_account_name(struct side_ctx *c) { (void)c; return NULL; }
 static struct wlr_box greeter_box(struct side_ctx *ctx, double s, int x, int y, int w, int h) {
     return (struct wlr_box){(ctx->id ? 1920 : 0) + (int)(x*s), (int)(y*s), (int)(w*s), (int)(h*s)};
 }

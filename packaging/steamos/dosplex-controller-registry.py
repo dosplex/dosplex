@@ -13,7 +13,10 @@ import stat
 import time
 
 BOOT_ID = Path('/proc/sys/kernel/random/boot_id')
-TARGETS = ('main', 'guest', 'unassigned')
+# player3 and player4 exist only in QuadPlex (experimental): they are side3 and side4. QUAD_ORDER is the order in which a
+# first owner is offered to the players on the screen.
+QUAD_ORDER = ('main', 'guest', 'player3', 'player4')
+TARGETS = QUAD_ORDER + ('unassigned',)
 # ADR-014 (amended 2026-11-16): a controller with no saved owner belongs to Main. Unassigned is a state the user chooses.
 NEW_OWNER = 'main'
 # ADR-014 (amended 2026-11-23): the first owner is decided when a controller is first awake, not when its receiver slot
@@ -46,15 +49,34 @@ def requested_target(record):
     return target
 
 
-def first_owner(state, main_has, guest_has):
+def is_quad(state):
+    """True when the state is QuadPlex's (experimental): its layouts, or the sides it adds."""
+    return state.get('layout') in ('quad', 'player3', 'player4') or 'side3' in state
+
+
+def first_owner(state, has, guest_has=None):
     """Who gets a controller that nobody has given an owner yet, at the moment it is first awake.
 
     The first one is Main's. While the second player is on the screen (every layout but Main alone) and has no
     controller that is awake, and Main has one, it is the second player's: a person who sits down with a second
-    controller can sign in without anyone opening a menu. main_has and guest_has say whether a controller (or the Steam
-    Deck's own controls) that is awake belongs to that player. What the user chooses in Devices is kept and always wins;
-    this only answers for a controller that has no owner at all."""
-    return 'guest' if state.get('layout') != 'single' and main_has and not guest_has else NEW_OWNER
+    controller can sign in without anyone opening a menu. In QuadPlex it is the first player on the screen, in the order
+    main, guest, player3, player4, that has none; when all of them have one, Main's. has says for each player (a dict
+    keyed by the names of QUAD_ORDER) whether a controller (or the Steam Deck's own controls) that is awake belongs to
+    that player. The two-player call first_owner(state, main_has, guest_has) works as before. What the user chooses in
+    Devices is kept and always wins; this only answers for a controller that has no owner at all."""
+    if not isinstance(has, dict):
+        has = dict(main=bool(has), guest=bool(guest_has))
+    layout = state.get('layout')
+    if not is_quad(state):
+        return 'guest' if layout != 'single' and has.get('main') and not has.get('guest') else NEW_OWNER
+    if not has.get('main'):
+        return NEW_OWNER
+    # on the screen: everyone in the quad; one player full screen shows that player (and Main is the fallback)
+    shown = QUAD_ORDER if layout == 'quad' else (layout,) if layout in QUAD_ORDER[1:] else ()
+    for player in QUAD_ORDER[1:]:
+        if player in shown and not has.get(player):
+            return player
+    return NEW_OWNER
 
 
 def controller_id(info, uniq, phys):
@@ -244,10 +266,16 @@ class Registry:
             if read_json(self.directory / (key + '.json')).get('first') != FIRST_PENDING: return False
         except (OSError, ValueError, TypeError, AttributeError):
             return False
+        return not self.chosen(key)
+
+    def chosen(self, key):
+        """Whether the user gave the controller its owner (Devices, `dosplex control assign`): assignments.json names it.
+
+        The owner in a controller's own record is the one DosPlex gave it (first_owner, or the owner a start named)."""
         try:
-            return key not in self.batch().get('assignments', {})
+            return key in self.batch().get('assignments', {})
         except (OSError, ValueError, TypeError, AttributeError):
-            return True         # (no usable file is no choices)
+            return False        # (no usable file is no choices)
 
     def decide(self, key, owner):
         """Give a controller that waited for it its first owner. The record keeps its number and no longer waits."""

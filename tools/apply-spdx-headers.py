@@ -51,7 +51,7 @@ EXCLUSIONS_FILE = 'legal/spdx-exclusions.txt'
 COVERED = ('compositor', 'guest', 'packaging', 'prototype', 'scripts', 'tests', 'tools', 'vm')
 OUTSIDE = ('.github', 'compatibility', 'docs', 'legal', 'private', 'website')
 # How a type of file writes a comment: 'hash' (#), 'c' (/* ... */) or 'slashes' (//).
-STYLES = {'.py': 'hash', '.sh': 'hash', '.service': 'hash', '.rules': 'hash', '.wrap': 'hash', '.c': 'c', '.h': 'c',
+STYLES = {'.py': 'hash', '.sh': 'hash', '.desktop': 'hash', '.service': 'hash', '.rules': 'hash', '.wrap': 'hash', '.c': 'c', '.h': 'c',
           '.qml': 'slashes', '.mjs': 'slashes'}
 NAMES = {'meson.build': 'hash', 'meson_options.txt': 'hash', 'PKGBUILD': 'hash', 'Containerfile': 'hash'}
 DATA = {'.json', '.md', '.txt', '.yaml', '.yml', '.lock', '.png', '.jpg', '.jpeg'}

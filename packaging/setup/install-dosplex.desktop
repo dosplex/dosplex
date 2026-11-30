@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright 2026 RoyÅke (Roy-Åke Martinsson)
+[Desktop Entry]
+Type=Application
+Name=Install DosPlex
+Comment=Install DosPlex from the release file in this folder
+Icon=system-software-install
+Terminal=false
+Exec=sh -c "f=\\${1#file://}; d=\\$(dirname -- \\"\\$f\\"); a=\\$(ls -t -- \\"\\$d\\"/dosplex-*.tar.gz 2>/dev/null | head -n 1); m() { if command -v kdialog >/dev/null 2>&1; then kdialog --sorry \\"\\$1\\"; elif command -v zenity >/dev/null 2>&1; then zenity --error --text \\"\\$1\\"; else echo \\"\\$1\\" >&2; fi; }; if [ -z \\"\\$a\\" ]; then m \\"Put dosplex-VERSION.tar.gz and its .minisig file in the same folder as this file. Then start it again.\\"; exit 1; fi; b=\\$(basename -- \\"\\$a\\" .tar.gz); t=\\$(mktemp -d \\"\\${XDG_RUNTIME_DIR:-/tmp}/dosplex-setup.XXXXXX\\") || exit 1; tar -xzf \\"\\$a\\" -C \\"\\$t\\" --wildcards --no-wildcards-match-slash '*/dosplex' '*/bundle/bin/dosplex-setup' '*/bundle/share/dosplex/setup/*' '*/bundle/share/dosplex/icons/*'; if [ ! -f \\"\\$t/\\$b/bundle/bin/dosplex-setup\\" ]; then rm -rf -- \\"\\$t\\"; m \\"This release has no visual installer. Install it from a terminal: see dosplex.org\\"; exit 1; fi; python3 \\"\\$t/\\$b/bundle/bin/dosplex-setup\\" --release \\"\\$a\\"; r=\\$?; rm -rf -- \\"\\$t\\"; exit \\$r" sh %k

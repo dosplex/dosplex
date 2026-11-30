@@ -25,6 +25,9 @@ import stat
 import subprocess
 import time
 
+# The sides that can own a controller (native-ownership.SIDES); side3 and side4 exist only in QuadPlex (experimental).
+SIDES = ('left', 'right', 'side3', 'side4')
+
 ACL = 'system.posix_acl_access'
 # The character major of the relay numbers: one that the kernel never hands out on its own (dynamic majors are 234-254
 # and 384-511). None turns the numbers off: relays then take a dynamic number and nothing counts as a numbered node.
@@ -169,7 +172,7 @@ def device_record(path):
 
 
 def create_for_devices(side, uid, paths):
-    if side not in ('left', 'right') or uid < 1000:
+    if side not in SIDES or uid < 1000:
         raise ValueError('invalid side owner')
     return {'schema': 1, 'side': side, 'uid': uid, 'devices': [device_record(path) for path in paths]}
 
@@ -328,7 +331,7 @@ def bindings(plan_path, side):
         if st.st_uid != 0 or st.st_mode & 0o022 or stat.S_ISLNK(st.st_mode):
             raise PermissionError('native input plan requires root-owned ancestors')
     plan = json.loads(plan_path.read_text())
-    if plan['schema'] != 1 or plan['side'] not in ('left', 'right'):
+    if plan['schema'] != 1 or plan['side'] not in SIDES:
         raise ValueError('invalid native input plan')
     if side != plan.get('routing_side',plan['side']):
         return []

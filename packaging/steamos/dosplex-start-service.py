@@ -1,15 +1,17 @@
 #!/usr/bin/python3
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2026 RoyÅke (Roy-Åke Martinsson)
-"""The socket service behind the Steam library entry: the one place a controller can start DosPlex.
+"""The socket service behind the Steam library entry: the one place a controller can start DosPlex, and the
+one place the installer window inside DosPlex's own desktop can turn it off and return to Desktop mode.
 
 Steam's Gaming mode has no terminal and no password prompt, so the library entry runs the start client
 as the main player, and the client talks to this service over a Unix socket. systemd starts the service
 for each connection (socket activation, Accept=no) and hands over the listening socket as descriptor 3.
-The service trusts exactly one account, named in its config file: anything else, anything but the exact
-request "start\n", is refused before a command runs. The command itself is fixed:
+The service trusts exactly one account, named in its config file: anything else, anything but one of the two
+exact requests below, is refused before a command runs. Each request has one fixed command:
 
-    <program from the config> control start
+    "start\n"    <program from the config> control start
+    "desktop\n"  <program from the config> control stop --to-desktop
 
 Nothing the client sent is ever passed to it; it runs with no shell, stdin closed and an environment of
 its own (PATH only). Its stdout comes back over the socket unchanged when it is one JSON object with the
@@ -34,6 +36,9 @@ DEFAULT_TIMEOUT = 90
 REQUEST_LIMIT = 64
 READ_TIMEOUT = 5
 ENVIRON = {'PATH': '/usr/bin:/bin'}
+START_WORDS = ('start',)
+# The only two requests, each with the words that follow `<program> control`. Nothing else is ever run.
+REQUESTS = {b'start\n': (START_WORDS, 'start'), b'desktop\n': (('stop', '--to-desktop'), 'desktop')}
 
 
 def fail(message):
@@ -143,25 +148,25 @@ class Service:
         self.program = value['program']
         return True
 
-    def run_program(self):
-        """Run the fixed start command and return the bytes to send back, unchanged or as a failure."""
+    def run_program(self, words=START_WORDS, what='start'):
+        """Run a fixed command and return the bytes to send back, unchanged or as a failure."""
         problem = trusted(self.program, 'program')
         if problem:
             fail('program %s' % problem)
-            return failure('The start command cannot be run.').encode()
+            return failure('The %s command cannot be run.' % what).encode()
         try:
-            done = subprocess.run([str(self.program), 'control', 'start'], stdout=subprocess.PIPE,
+            done = subprocess.run([str(self.program), 'control', *words], stdout=subprocess.PIPE,
                                   stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
                                   env=ENVIRON, timeout=self.timeout, check=False)
         except (OSError, ValueError):
-            return failure('The start command could not be run.').encode()
+            return failure('The %s command could not be run.' % what).encode()
         except subprocess.TimeoutExpired:
-            return failure('The start command did not answer in time.').encode()
+            return failure('The %s command did not answer in time.' % what).encode()
         if done.returncode != 0 and not done.stdout:
-            return failure('The start command could not be run.').encode()
+            return failure('The %s command could not be run.' % what).encode()
         if is_control_answer(done.stdout):
             return done.stdout
-        return failure('The start command\'s answer could not be read.').encode()
+        return failure('The %s command\'s answer could not be read.' % what).encode()
 
     def connection(self, connection):
         """One connection, end to end. Returns the answer's code for the log line."""
@@ -177,11 +182,12 @@ class Service:
             connection.sendall(refusal('Only the main player\'s account can start DosPlex.').encode())
             connection.shutdown(socket.SHUT_WR)
             return 'refused'
-        if raw != b'start\n':
+        if raw not in REQUESTS:
             connection.sendall(bad_request().encode())
             connection.shutdown(socket.SHUT_WR)
             return 'bad-request'
-        text = self.run_program()
+        words, what = REQUESTS[raw]
+        text = self.run_program(words, what)
         connection.sendall(text)
         connection.shutdown(socket.SHUT_WR)
         return json.loads(text.decode())['code']

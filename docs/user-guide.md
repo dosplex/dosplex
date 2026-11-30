@@ -38,6 +38,8 @@ with Steam running, or add it once by hand: in Desktop mode, in Steam, choose
 
 ### Install and start: details from the manual
 
+You can install with a window instead of a terminal: put the archive, its signature file and `install-dosplex.desktop` in one folder in Desktop mode and double-click it. After an install, **DosPlex Setup** in the application menu opens the same window to uninstall. [The installation guide](steamos-installation.md#with-the-visual-installer) has the steps.
+
 A signed release is an archive (`dosplex-VERSION.tar.gz`) and its signature file.
 
 No controller has to be connected or awake for the install.
@@ -100,7 +102,7 @@ The first line of your menu says whose menu it is, for example **DosPlex · Main
 | Display | Picture size, the frame-rate counter, brightness |
 | Devices | Who has which controller, mouse and keyboard |
 | Audio | Where your sound goes and which microphone is yours |
-| Session | Reset your side. *Main only:* the layout, power and Turn off DosPlex |
+| Session | Reset your side. *Main only:* the layout (with **Quad** in [QuadPlex](manual/17-experimental.md)), power and Turn off DosPlex |
 
 ## Help in the menu
 
@@ -329,6 +331,12 @@ Wake a sleeping controller before trying to move it between players.
 
 The Devices page lists the controllers that are connected first, then the ones DosPlex knows that are asleep or off. An empty slot of a Steam Controller receiver is not listed; it gets a row when a controller wakes on it.
 
+A Steam Controller receiver that you plug in while DosPlex runs is taken in by itself: its controllers get rows when they wake, as for a receiver that was there at the start. A receiver that you unplug keeps its rows until DosPlex stops. A Steam Controller connected over Bluetooth goes to its player's Steam like a gamepad and opens the menu with the chord, which also reaches the game.
+
+A controller that DosPlex gave to Main by its own first guess goes to the second player when it wakes while they have none and Main has another.
+
+A gamepad on USB that has a sound card of its own, such as a DualShock or DualSense, brings the card to its owner (see [Choose your sound](#choose-your-sound)). In [QuadPlex](manual/17-experimental.md), a controller saved for Player 3 or Player 4 shows as **Unassigned** in a start of two players, and either player can claim it. It goes back to its player in the next QuadPlex.
+
 ## Choose your sound
 
 The first time DosPlex runs, Main gets the output your system already uses (the
@@ -368,6 +376,8 @@ Guest's own Steam shows just one output, **DosPlex sound**, and one microphone,
 **DosPlex microphone**. Choose the real devices in the DosPlex Audio menu; Steam's
 own audio settings cannot change them.
 
+A gamepad on USB that has a sound card of its own, such as a DualShock or DualSense, gives that card to its owner: the owner hears through it and, when they have no microphone of their own, speaks into it, and the other player is kept off it. With only a controller, the D-pad reaches **Use own output** and **Join shared speakers** on the **Audio** page.
+
 **Stop sharing** ends the shared mix. Each player then hears only the output they claimed, and a player who claimed none hears nothing until the mix is on again or they claim one. A list of outputs or microphones that does not fit on one page has **Next** and **Previous** at the bottom.
 
 ## Take the whole screen, then return to two people
@@ -398,6 +408,8 @@ Main's **Session** page has **Turn off DosPlex**. It asks first. Then it asks St
 Restart does, stops both sessions and DosPlex, and the screen returns to normal SteamOS. The machine stays on.
 Both players' games close, so save first. If something goes wrong the screen returns to Main's menu on the
 Session page with a message. It has not been shown to work on a Steam Deck or a Steam Machine yet.
+
+On a Steam Deck the power button works while DosPlex runs. A short press does what **Sleep** below does, in every layout. A press held for one second opens Main's menu on the **Session** page, as the chord does. A press within three seconds after the machine woke is ignored, so the press that wakes the Deck does not put it to sleep again.
 
 Main's **Session** page also has machine power:
 
@@ -611,12 +623,11 @@ A game remembers the resolution you chose in its own video settings. If you last
 
 The library's tidy-up runs as the administrator and trusts things that a program in a player's account can change. These are open in this release:
 
-- A program in a player's account can name a folder that is not that player's as one of their Steam libraries. The tidy-up then moves and renames files in it.
 - While a library is being put in place, a program in a player's account can redirect it to another folder.
 - A game on an SD card or a USB drive that arrives while Steam runs can be played before Steam has checked its files.
 - A file list that one account forges can remove the other player's copy of a game, or stop it from being updated.
 
-So turn the library on only when both accounts on the machine belong to people you trust, and not on a machine that others can log in to.
+The library is the one place where the two accounts share files, so it is also where the separation between the players is weakest, and there may be effects nobody has seen yet. A new install turns it on. To opt out, untick it in the installer window, install with `--no-library`, or run `dosplex library off` afterwards. See [The shared game library](manual/18-the-shared-game-library.md). `dosplex uninstall` gives every shared game back by itself before it removes DosPlex; `--give-games-back` answers its question in advance.
 
 - Each player's own files of a shared game stay their own. Saves, settings and anything a game writes into its folder are kept per player, not shared.
 - A game goes back to the player who shared it first when you turn the library off. What the other player had written into that game's folder is not deleted: it is moved to that player's `conflicts` folder in the store, which only the administrator can read.

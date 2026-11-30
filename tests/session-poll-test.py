@@ -31,6 +31,7 @@ DECLARATIONS = r'''#define _GNU_SOURCE
 #include <unistd.h>
 enum side_state {SIDE_GREETER, SIDE_CLAIMED};
 #define SIDE_LEFT 0
+static const char *side_name(int id) { return "left"; }
 @DISPLAY_RESULT@
 struct dosplex_config { bool allow_nested_sessions; };
 struct compositor { struct dosplex_config config; };

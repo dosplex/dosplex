@@ -20,6 +20,9 @@ build  checks the bundle against its own manifest, adds a "release" entry to the
            dosplex-VERSION.manifest.json.minisig   its detached signature (with --sign-with)
            dosplex-VERSION.index-entry.json        this release's entry for the channel index
            dosplex-VERSION.sbom.json, dosplex-VERSION.THIRD-PARTY-NOTICES.md, dosplex-VERSION.NOTICE
+           install-dosplex.desktop                 the launcher people double-click beside the archive and its
+                                                   signature (a copy of packaging/setup/; not part of the archive,
+                                                   which may hold nothing outside its signed manifest)
        It then checks the result the way a device does, with the verifier and the pinned keys of the program
        that it just packed, and prints the SHA-256 of that program for the release page.
 index  merges the entries of the releases into dosplex-index.json, the file `dosplex update` reads, and signs it.
@@ -47,6 +50,7 @@ import types
 
 sys.dont_write_bytecode = True
 DEFAULT_PROGRAM = Path(__file__).resolve().with_name('dosplex')
+SETUP_LAUNCHER = Path(__file__).resolve().parent.parent / 'packaging' / 'setup' / 'install-dosplex.desktop'
 KEY_BLOCK = re.compile(r'(# BEGIN RELEASE KEYS[^\n]*\n)(.*?)(# END RELEASE KEYS)', re.S)
 DECISION_MARKER = 'OWNER DECISION REQUIRED'    # written by tools/generate-notices.py (its DECISION constant)
 
@@ -238,6 +242,10 @@ def cmd_build(args):
     minisign = find_minisign(args.minisign) if args.sign_with else None
     if args.sign_with and not Path(args.sign_with).is_file():
         raise ReleaseError('the secret key file %s does not exist' % args.sign_with)
+    try:
+        launcher = SETUP_LAUNCHER.read_bytes()
+    except OSError as error:
+        raise ReleaseError('cannot read the launcher %s that goes beside the archive: %s' % (SETUP_LAUNCHER, error)) from None
     program, shipped = program_with_keys(args)
     manifest, _, verified = read_bundle(program, args.bundle)
     version = manifest['version']
@@ -280,6 +288,7 @@ def cmd_build(args):
                 files[name + suffix] = verified.files[asset][0]
         entry = index_entry(program, manifest_raw, archive, base_url or '')
         files[name + '.index-entry.json'] = (json.dumps(entry, indent=2) + '\n').encode()
+        files[SETUP_LAUNCHER.name] = launcher
         for asset, data in files.items():
             (staging / asset).write_bytes(data)
         signature = staging / (name + '.manifest.json.minisig')
@@ -302,6 +311,7 @@ def cmd_build(args):
         raise
     print('release   %s (sequence %d, commit %s)' % (version, sequence, manifest['commit']))
     print('written   %s' % out)
+    print('launcher  %s  %s  <- goes beside the archive and its signature; not in the archive' % (sha256(launcher), SETUP_LAUNCHER.name))
     print('manifest  %s  %s.manifest.json' % (sha256(manifest_raw), name))
     print('archive   %s  %s.tar.gz (%d bytes)' % (sha256(archive), name, len(archive)))
     print('program   %s  dosplex %s  <- the installer hash for the release page' % (sha256(shipped), program.CLI_VERSION))

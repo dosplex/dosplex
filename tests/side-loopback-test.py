@@ -249,6 +249,31 @@ class Prepare(unittest.TestCase):
         self.assertIn('keeps the shared loopback', said)
         self.assertEqual(len(self.pinned), 1)
 
+    def test_each_guest_role_side_has_its_own_address(self):
+        for side, address in (('right', '127.0.0.2'), ('side3', '127.0.0.3'), ('side4', '127.0.0.4')):
+            with self.subTest(side=side):
+                self.pinned.clear()
+                arguments, said = said_by(m.prepare_loopback, side, self.root)
+                self.assertEqual(self.pinned, [(self.root / side, address)])
+                self.assertEqual(arguments, loopback.systemd_properties(self.root / side))
+                self.assertIn('%s has its own loopback address %s' % (side, address), said)
+                m.release_loopback(side, self.root)
+        self.assertEqual(len({m.SIDE_LOOPBACK[s] for s in m.GUEST_ROLE_SIDES}), 3)
+
+    def test_the_environment_address_is_Guests_only_and_shared_switches_every_side_off(self):
+        os.environ['DOSPLEX_GUEST_LOOPBACK'] = '127.0.0.77'
+        said_by(m.prepare_loopback, 'right', self.root)
+        said_by(m.prepare_loopback, 'side3', self.root)
+        self.assertEqual(self.pinned, [(self.root / 'right', '127.0.0.77'), (self.root / 'side3', '127.0.0.3')])
+        os.environ['DOSPLEX_GUEST_LOOPBACK'] = 'shared'
+        arguments, said = said_by(m.prepare_loopback, 'side4', self.root)
+        self.assertEqual(arguments, [])
+        self.assertIn('side4 keeps the shared loopback', said)
+
+    def test_quadplex_addresses_are_ones_a_side_may_have(self):
+        for address in ('127.0.0.3', '127.0.0.4'):
+            self.assertEqual(loopback.side_address(address), address)
+
     def test_a_failure_is_said_and_the_side_starts_without(self):
         for address, problem in (('127.0.0.1', 'cannot be a side'), ('203.0.113.1', 'cannot be a side')):
             arguments, said = said_by(m.prepare_loopback, 'right', self.root, address)
@@ -301,7 +326,7 @@ class FakeSession:
 class Supervised(unittest.TestCase):
     """The real supervise() loop with fake sessions and a pin that writes ordinary files."""
 
-    def supervise(self, side, role, *, pin_fails=False, with_root=True):
+    def supervise(self, side, role, *, pin_fails=False, with_root=True, layout='vertical'):
         if os.getuid() < 1000:
             self.skipTest('supervise() only runs sessions for an ordinary user')
         temp = tempfile.TemporaryDirectory(prefix='dosplex-supervisor-loopback-')
@@ -314,7 +339,8 @@ class Supervised(unittest.TestCase):
         host = socket.socket(socket.AF_UNIX)
         host.bind(str(host_path))
         self.addCleanup(host.close)
-        m.atomic_json(state, {'layout': 'vertical', 'contract_version': 2, 'left': dict(ENTRY), 'right': dict(ENTRY, x=960)})
+        m.atomic_json(state, {'layout': layout, 'contract_version': 2, 'left': dict(ENTRY), 'right': dict(ENTRY, x=960),
+                              'side3': dict(ENTRY, y=540), 'side4': dict(ENTRY, x=960, y=540)})
 
         def pin(folder, address):
             if pin_fails:
@@ -376,6 +402,16 @@ class Supervised(unittest.TestCase):
         self.assertTrue(pinned)
         self.assertEqual(said.count('has its own loopback address 127.0.0.2'), 1)
         self.assertFalse(self.pins.exists())
+
+    def test_quadplex_sides_each_get_their_own_address_and_the_guest_media_root(self):
+        for side, address in (('side3', '127.0.0.3'), ('side4', '127.0.0.4')):
+            with self.subTest(side=side):
+                pinned, said = self.supervise(side, 'guest', layout='quad')
+                expected = {'properties': loopback.systemd_properties(self.pins / side)}
+                self.assertEqual(FakeSession.started_with, [expected, expected])
+                self.assertTrue(pinned)
+                self.assertEqual(said.count('%s has its own loopback address %s' % (side, address)), 1)
+                self.assertFalse(self.pins.exists())
 
     def test_main_keeps_the_hosts_loopback(self):
         pinned, said = self.supervise('left', 'primary')

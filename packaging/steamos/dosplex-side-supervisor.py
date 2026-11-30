@@ -53,7 +53,12 @@ def prepare_privileged_state():
 DEFAULT_GUEST_AUDIO_SERVER = 'unix:/run/dosplex/audio/guest/pulse/native'
 
 
-def audio_environment(role):
+def audio_environment(role, side=None):
+    if side in ('side3', 'side4'):
+        # QuadPlex (experimental): their own endpoint, never Guest's. The session names the real one itself (device-view
+        # session, select_audio); with none the launcher gives the side a silent server.
+        return {'DOSPLEX_GUEST_AUDIO_SERVER': os.environ.get('DOSPLEX_%s_AUDIO_SERVER' % side.upper(),
+                                                              'unix:/run/dosplex/audio/%s/pulse/native' % side)}
     if role == 'guest':
         return {'DOSPLEX_GUEST_AUDIO_SERVER': os.environ.get('DOSPLEX_GUEST_AUDIO_SERVER', DEFAULT_GUEST_AUDIO_SERVER)}
     return {'DOSPLEX_AUDIO_SERVER': os.environ.get('DOSPLEX_AUDIO_SERVER', '127.0.0.1')}
@@ -121,6 +126,12 @@ def prepare_media_root(root=MEDIA_ROOT):
     return True
 
 
+# The sides. left and right are Main and Guest; side3 and side4 exist only in QuadPlex (experimental) and are
+# guest-role sides like right. Each guest-role side gets its own loopback address, because Steam binds fixed ports.
+SIDES = ('left', 'right', 'side3', 'side4')
+GUEST_ROLE_SIDES = ('right', 'side3', 'side4')
+SIDE_LOOPBACK = {'right': side_loopback.DEFAULT_ADDRESS, 'side3': '127.0.0.3', 'side4': '127.0.0.4'}
+
 # Where the programs that give Guest its own loopback address are pinned (dosplex-side-loopback.py, T-452). A bpf
 # filesystem keeps nothing over a reboot.
 LOOPBACK_ROOT = Path('/sys/fs/bpf/dosplex')
@@ -136,7 +147,12 @@ def prepare_loopback(side, root=LOOPBACK_ROOT, address=None):
     host's loopback. A set left behind by a supervisor that was killed is replaced. A failure is said and never
     stops a side: it then starts on the shared loopback, as it did before, and returns [].
     """
-    address = address or os.environ.get('DOSPLEX_GUEST_LOOPBACK') or side_loopback.DEFAULT_ADDRESS
+    # DOSPLEX_GUEST_LOOPBACK is Guest's (right) address, or `shared` for every side; side3 and side4 have fixed ones.
+    override = os.environ.get('DOSPLEX_GUEST_LOOPBACK')
+    if side == 'right' or override == 'shared':
+        address = address or override or SIDE_LOOPBACK['right']
+    else:
+        address = address or SIDE_LOOPBACK.get(side) or side_loopback.DEFAULT_ADDRESS
     if address == 'shared':
         say(f'{side} keeps the shared loopback (DOSPLEX_GUEST_LOOPBACK=shared)')
         return []
@@ -245,7 +261,7 @@ def release_game_library(owner, store=None, module=None):
 class Session:
     """A unique systemd unit is the ownership handle, never a recovered PID."""
     def __init__(self, side, owner, command, environment, *, user_manager=False, parent_unit=None, properties=()):
-        if side not in ('left', 'right'):
+        if side not in SIDES:
             raise ValueError('invalid side')
         self.properties = list(properties)
         if any(not isinstance(item, str) or not item.startswith('--property=BPFProgram=') for item in self.properties):
@@ -346,6 +362,10 @@ def desired_activity(path, side, role):
     activity = data[side].get('activity', 'active')
     if activity not in ('active', 'standby', 'off'):
         raise ValueError('invalid session activity state')
+    if data['layout'] in ('quad', 'player3', 'player4') or 'side3' in data:
+        # QuadPlex: in every layout (the quad, Main alone, one player full screen) each side follows its own activity,
+        # which the compositor sets: a full screen puts every other side on standby, and the quad sets all of them active.
+        return activity
     if activity == 'active' and role == 'guest' and data['layout'] == 'single':
         return 'standby'
     return activity
@@ -799,8 +819,8 @@ def client_display_report(endpoint, instance, revision, game_width, game_height,
                                         'result': result, 'detail': detail}, server_uid=server_uid)
 
 
-def request_change(side, operation, value=None, *, side_root=None):
-    if side not in ('left', 'right') or operation not in ('mode', 'restart', 'stop'):
+def request_change(side, operation, value=None, *, side_root=None, steam_asked=False):
+    if side not in SIDES or operation not in ('mode', 'restart', 'stop'):
         raise ValueError('invalid side request')
     if operation == 'mode' and value not in ('gaming', 'desktop'):
         raise ValueError('invalid activity')
@@ -815,7 +835,11 @@ def request_change(side, operation, value=None, *, side_root=None):
         instance = state.get('instance')
         if not isinstance(instance, str) or len(instance) != 32:
             raise ValueError('side has no supervisor instance; recovery is required')
-        value = json.dumps({'instance': instance, 'side': side, 'owner': state['owner']})
+        request = {'instance': instance, 'side': side, 'owner': state['owner']}
+        if steam_asked:
+            # The power helper has already asked this side's Steam to quit: the stop does not ask it again.
+            request['steam_asked'] = True
+        value = json.dumps(request)
     fd, temporary = tempfile.mkstemp(prefix='.request-', dir=directory)
     try:
         with os.fdopen(fd, 'w') as stream:
@@ -843,13 +867,16 @@ def main():
         if os.geteuid() != 0:
             raise PermissionError('must run as root')
         operation = sys.argv[1].removeprefix('request-')
-        if len(sys.argv) != (4 if operation == 'mode' else 3):
+        # request-stop SIDE [--steam-asked]: the flag says the caller has already asked the side's Steam to quit.
+        steam_asked = operation == 'stop' and sys.argv[3:] == ['--steam-asked']
+        if len(sys.argv) != (4 if operation == 'mode' else 3) and not steam_asked:
             raise ValueError('invalid request arguments')
         prepare_privileged_state()
-        request_change(sys.argv[2], operation, sys.argv[3] if operation == 'mode' else None)
+        request_change(sys.argv[2], operation, sys.argv[3] if operation == 'mode' else None,
+                       steam_asked=steam_asked)
         return 0
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('side', choices=('left', 'right'))
+    parser.add_argument('side', choices=SIDES)
     parser.add_argument('owner')
     args = parser.parse_args()
     if os.geteuid() != 0:
@@ -866,7 +893,7 @@ def main():
         Path(os.environ.get('DOSPLEX_STATE_PATH', '/run/dosplex/state.json')),
         Path(os.environ.get('DOSPLEX_RUNTIME_DIR', '/run/dosplex')) / os.environ.get('DOSPLEX_WAYLAND_DISPLAY', 'dosplex-0'),
         root, stop_event,
-        role=os.environ.get('DOSPLEX_SIDE_ROLE', 'guest' if args.side == 'right' else 'primary'),
+        role=os.environ.get('DOSPLEX_SIDE_ROLE', 'guest' if args.side in GUEST_ROLE_SIDES else 'primary'),
         payload=os.environ.get('DOSPLEX_SESSION_PAYLOAD', 'steam'),
         script=os.environ.get('DOSPLEX_REAL_SESSION_SCRIPT') or None,
         launch_token=os.environ.get('DOSPLEX_LAUNCH_TOKEN', ''),
@@ -876,7 +903,7 @@ def main():
 def supervise(side, owner, directory, state_path, host_socket, root, stop_event,
               *, session_factory=Session, role='primary', payload='steam', script=None, launch_token='',
               media_root=None, loopback_root=None):
-    if side not in ('left', 'right'):
+    if side not in SIDES:
         raise ValueError('invalid side')
     if not isinstance(launch_token, str) or (launch_token and
             (len(launch_token) != 32 or any(c not in '0123456789abcdef' for c in launch_token))):
@@ -1005,7 +1032,18 @@ def supervise(side, owner, directory, state_path, host_socket, root, stop_event,
             request = json.loads((directory / 'stop').read_text())
         except (OSError, ValueError):
             return False
-        return request == {'instance': instance, 'side': side, 'owner': owner}
+        return isinstance(request, dict) and \
+            {key: value for key, value in request.items() if key != 'steam_asked'} == \
+            {'instance': instance, 'side': side, 'owner': owner}
+
+    def steam_asked_already():
+        """The stop that was asked for says the power helper has asked this side's Steam to quit (its step a).
+        A stop file without the field, or one that is not for this instance, says nothing of the kind."""
+        try:
+            request = json.loads((directory / 'stop').read_text())
+        except (OSError, ValueError):
+            return False
+        return stopping() and request.get('steam_asked') is True
 
     def state(lifecycle, active=True):
         atomic_json(directory / 'session.json', {
@@ -1143,7 +1181,7 @@ def supervise(side, owner, directory, state_path, host_socket, root, stop_event,
                 'DOSPLEX_SESSION_INSTANCE': instance,
                 'DOSPLEX_SESSION_CONTROL_CLIENT': str(Path(__file__).resolve()),
                 'DOSPLEX_SIDE_ROLE': role,
-                **audio_environment(role),
+                **audio_environment(role, side),
                 **desktop_environment(),
                 'DOSPLEX_SESSION_PAYLOAD': payload if mode == 'gaming' else 'desktop',
                 'DOSPLEX_OUTPUT_WIDTH': str(live['width']), 'DOSPLEX_OUTPUT_HEIGHT': str(live['height']),
@@ -1237,8 +1275,13 @@ def supervise(side, owner, directory, state_path, host_socket, root, stop_event,
             # systemd is already taking the units down (the session is being stopped or recovered, or the
             # compositor is gone), `dosplex stop` has asked Steam before it got here, and a recovery must not
             # be held up.
+            # A stop that the power helper asked for after asking Steam itself (its step a) asks nobody again:
+            # a Steam that ignored the first ask would only be waited for a second time.
             if not stop_event.is_set():
-                quit_steam(STOP_STEAM_QUIT_SECONDS if stopping() else RESTART_STEAM_QUIT_SECONDS)
+                if steam_asked_already():
+                    say(f'{side}: Steam was already asked to quit by the power helper; stopping the unit at once')
+                else:
+                    quit_steam(STOP_STEAM_QUIT_SECONDS if stopping() else RESTART_STEAM_QUIT_SECONDS)
             stop_session()
             end_session()
             # The transient service is confirmed stopped before restoring any

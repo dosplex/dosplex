@@ -22,6 +22,8 @@ missing, and your feedback is what improves it. See [what alpha means](docs/manu
 - **Started by hand.** You start DosPlex from Steam's library. Nothing runs at boot, and a restart of the
   machine always brings back plain SteamOS.
 - **Easy to leave.** **Turn off DosPlex** in the menu brings stock Steam back. Uninstalling removes it.
+- **A window to install.** In Desktop mode, double-click `install-dosplex.desktop` to install, and use **DosPlex Setup** to uninstall. The terminal commands stay.
+- **Four players (experimental).** `dosplex start --quadplex` puts four players on one screen. See [Experimental](docs/manual/17-experimental.md).
 - **Help in the menu.** The manual is one button away, with a controller.
 - **Nothing leaves your machine.** No account, no telemetry, no analytics. [PRIVACY.md](PRIVACY.md) says so in full.
 
@@ -52,8 +54,9 @@ Read [the manual](docs/manual/README.md) first; it is short. In brief, in Deskto
 - DosPlex keeps two players apart in ordinary use. It is not yet a wall against a player who sets out to
   cross it: use the alpha with people you trust at the same screen. [The limitations page](docs/limitations.md)
   says exactly what is open.
-- The shared game library and the start at boot are in the program, off, and
-  [experimental](docs/manual/17-experimental.md).
+- The shared game library is on after a new install and has open defects. To leave it off, see
+  [The shared game library](docs/manual/18-the-shared-game-library.md#opt-out). The start at boot is
+  off and experimental. See [Experimental](docs/manual/17-experimental.md).
 - Game compatibility is checked game by game. [The compatibility page](docs/compatibility.md) shows what has
   been played and accepted so far.
 

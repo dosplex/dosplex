@@ -141,15 +141,33 @@ class Workspace(unittest.TestCase):
 class ReleaseBuild(Workspace):
     def test_it_writes_the_archive_the_manifest_its_signature_the_entry_and_the_copies(self):
         self.assertBuilt(self.build())
-        self.assertEqual(self.files(), sorted(self.NAME + suffix for suffix in (
+        self.assertEqual(self.files(), sorted([self.NAME + suffix for suffix in (
             '.tar.gz', '.manifest.json', '.manifest.json.minisig', '.index-entry.json', '.sbom.json',
-            '.THIRD-PARTY-NOTICES.md', '.NOTICE')))
+            '.THIRD-PARTY-NOTICES.md', '.NOTICE')] + ['install-dosplex.desktop']))
         out = self.dir / 'release'
         self.assertEqual((out / (self.NAME + '.sbom.json')).read_bytes(), (self.bundle / 'sbom/dosplex-sbom.json').read_bytes())
         self.assertEqual((out / (self.NAME + '.NOTICE')).read_bytes(), (self.bundle / 'NOTICE').read_bytes())
         for item in out.iterdir():
             self.assertEqual(stat.S_IMODE(item.stat().st_mode), 0o644)
         self.assertEqual(stat.S_IMODE(out.stat().st_mode), 0o755)
+
+    def test_the_launcher_for_the_visual_installer_is_written_beside_the_archive_and_is_not_in_it(self):
+        code, out, err = self.assertBuilt(self.build())
+        launcher = self.dir / 'release' / 'install-dosplex.desktop'
+        self.assertEqual(launcher.read_bytes(), (ROOT / 'packaging/setup/install-dosplex.desktop').read_bytes())
+        self.assertIn('launcher  %s  install-dosplex.desktop' % hashlib.sha256(launcher.read_bytes()).hexdigest(), out)
+        members = dosplex.read_archive_members((self.dir / 'release' / (self.NAME + '.tar.gz')).read_bytes())
+        self.assertFalse([name for name in members if name.endswith('.desktop')], sorted(members))
+        # an unsigned build writes it too
+        self.assertBuilt(self.build(out='unsigned', sign=False))
+        self.assertTrue((self.dir / 'unsigned' / 'install-dosplex.desktop').is_file())
+
+    def test_a_missing_launcher_stops_the_build_before_anything_is_written(self):
+        with mock.patch.object(release, 'SETUP_LAUNCHER', self.dir / 'no-such-launcher.desktop'):
+            code, out, err = self.build()
+        self.assertNotEqual(code, 0)
+        self.assertIn('cannot read the launcher', err)
+        self.assertFalse((self.dir / 'release').exists())
 
     def test_the_manifest_is_the_bundle_manifest_plus_a_release_entry_and_is_the_one_in_the_archive(self):
         self.assertBuilt(self.build())

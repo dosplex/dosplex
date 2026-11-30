@@ -26,12 +26,23 @@ later in the same session (after it updated itself, for example), the controller
 the same, and one of them that then reconnects, or goes to the other player and comes back, does not reach that
 Steam until DosPlex is turned off and started again.
 
+A Steam Controller connected over Bluetooth is carried like a gamepad: the two HID devices that the kernel's
+hid-steam driver shows for it are one controller, its hidraw node goes to its player's Steam, its evdev nodes stay
+readable by root only, and the menu chord is read from its reports. The chord also reaches the game, as with other
+gamepads. It has fixture tests and one move between players seen on a Steam Machine; it has not had the
+physical checks yet.
+
+A Steam Controller receiver plugged in while DosPlex runs is enrolled by a unit of the session that looks for slots
+that are not enrolled yet, two seconds after the last hidraw event and every 30 seconds, and retries a slot that
+fails. A receiver that is unplugged keeps its slots until DosPlex stops.
+
 The Steam Controller puck 28de:1305 is carried the same as the 1304 puck, including the firmware-update
 guard. The older Steam Controller dongle 28de:1142 is not supported.
 
 A controller gets its first owner when it is first awake: the first one is Main's, and
 while the second player is on the screen with no controller that is awake, the next one
-is theirs. A controller that appears never changes the layout. `dosplex start` enrolls every
+is theirs. A controller that DosPlex gave to Main by its own first guess goes to the second player when it wakes
+while they have none and Main has another. A controller that appears never changes the layout. `dosplex start` enrolls every
 slot of the receivers that are plugged in, awake or not, up to eight slots in all, on a
 Steam Deck as well; an empty slot belongs to nobody until a controller wakes on it. The
 user can release a controller (Unassigned) or give it to the other player, and the owner is kept in `/var/lib/dosplex/controllers` across a stop and
@@ -87,6 +98,40 @@ update cannot start inside a side. Decline the prompt. The refusal has been
 tested with synthetic input only, not with a real controller. The Deck's built-in
 controller is not covered.
 
+A gamepad on USB whose sound card is another interface of the same USB device (a DualShock or DualSense) brings
+that card to its owner: the audio router gives the owner the card's output and, when they have none of their own,
+its microphone, and keeps the other player off it. The match is by the sysfs path, not by name. A Bluetooth pad has
+no such card, and only fixture tests cover this; it has not been listened to on a device.
+
+On a Steam Deck the power button works while DosPlex runs. The compositor reads the devices tagged as the power
+button read only and without a grab: a short press does what **Sleep** in Main's menu does, and a press held one
+second opens Main's menu on **Session**. A press within three seconds after the machine resumed, or after a suspend
+that DosPlex started, is ignored, so the press that wakes the Deck does not put it back to sleep. It was measured
+on an LCD and an OLED Deck; a machine without such a device is not touched.
+
+## QuadPlex
+
+QuadPlex (`dosplex start --quadplex`) is experimental. It shows four sides in the quadrants of the screen: Main,
+Guest and the accounts named in `/etc/dosplex/players.conf`. Player 3 and Player 4 have a menu, controllers
+through **Devices** (Main, Guest, Player 3, Player 4, Unassigned) and sound, and each has a full screen. The extra
+sides run a private, silent audio server of their own so that Steam starts; their sound goes through the audio
+router's endpoints like Guest's. What is still open:
+
+- A real Steam sign-in and a game on the third and fourth side. Only the sign-in page of those sides was driven.
+- A docked Steam Deck and a Steam Machine. The rounds ran on one Steam Deck with its own screen.
+- A keyboard or mouse given to one player on a real device. In QuadPlex they follow the pointer unless Main gives
+  one to a player.
+- Removing the extra accounts with `uninstall --remove-guest` was not run on a device.
+- The picture of a player with the full screen fits again only when the menu opens or Steam resizes.
+- The controllers in those rounds were virtual ones.
+
+## The visual installer
+
+`dosplex-setup` is a GTK 4 window for Desktop mode that installs and uninstalls through `dosplex setup-backend`.
+It asks three things when they apply: the shared game library, starting at boot, and going on with an untested
+version. Controller slots, a TV mode and starting right after the install stay with the terminal command. It
+was run on a Steam Deck.
+
 ## Sessions, rendering and applications
 
 Two accounts, independent Steam sessions, desktop round trips, side resets,
@@ -138,7 +183,7 @@ sleep request: seen on a Steam Deck (client 1795048523), both sides asked at 360
 with the lock held. A sleep that Guest's Steam asks for (**Sleep** in Guest's own Steam
 menu) is refused by the system, and that Steam then stays on its sleep picture until
 its side is started again. Putting one side to sleep alone, and the machine when the
-last side sleeps, is not built.
+last side sleeps, is not built. On a Steam Deck the power button sleeps the machine at a short press (see above).
 
 Standby freezes a side, and Steam counts the frozen time as idle time. Seen on a Steam Deck: a side that was
 frozen for 62 minutes asked the system to sleep one second after it was thawed, before the input count that the
@@ -202,7 +247,7 @@ side has started keeps the settings it was mounted with, in both sides, until th
 side restarts, and only its file permissions decide who can use it. Guest cannot
 reach Main's drives under `/run/media/deck`. A side that was already running when
 DosPlex was updated keeps its earlier view until its next restart. Each account keeps its own
-game library unless you turn on the experimental shared library (see [Experimental features](manual/17-experimental.md)).
+game library unless the shared game library is on, which it is after a new install (see [The shared game library](manual/18-the-shared-game-library.md), which says how to leave it off).
 
 A newer Steam client sets a side's screen back to 1920x1080 by itself whenever it has more pixels than 1920x1200,
 unless Steam's own setting "Enable Native Resolution on External Displays" (Settings, Developer) is on. A half of a 4K
@@ -253,17 +298,15 @@ published with the gaps below stated, not fixed. Run it only with people you tru
   that side's part of the screen. A program run from one player's account can place a window over the other
   player's part and take that player's pointer. The compositor offers each player's input seat only to that
   player's account, so such a window does not get the other player's key presses.
-- **An old menu program is still accepted without a check of who runs it.** The compositor's Wayland socket
-  can be reached from both players' accounts, and it still accepts the application id of an earlier
-  menu program, `dosplex-hud`, from either. In a test, a program run as the Guest account had such a
-  window accepted. The effect is the one above: a window over the other player's part.
 - **The two sides share one network.** Both players' programs run in the machine's one network namespace. A
   program on one side can reach a network service that a program on the other side opens on the machine
   itself (`127.0.0.1`).
 
-The shared game library and the start at boot are off unless you turn them on, and are experimental. The
-library has known open defects in code that runs as root; [Experimental features](manual/17-experimental.md)
-lists them. Do not turn the library on where an account on the machine is not trusted.
+The start at boot is off unless you turn it on, and is experimental. The shared game library is on after a new
+install and stays as it was after an update. It is the one place where the two accounts share files, so it is also
+where their separation is weakest. The library has known open defects in code that runs as root;
+[The shared game library](manual/18-the-shared-game-library.md) lists them and says how to opt out. Turn the
+library off (`dosplex library off`), or install with `--no-library`, where an account on the machine is not trusted.
 
 The repository also holds systemd units of an earlier, never released way to run DosPlex as a system service
 (`packaging/steamos/usr/lib/systemd/system/`). A release does not install them. One of them creates a runtime

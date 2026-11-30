@@ -230,10 +230,28 @@ def sandbox_command(home, runtime, extra, inner):
             *extra, '--cap-drop', 'ALL', '--setenv', 'DOSPLEX_INSIDE_DEVICE_VIEW', '1', '--', *inner]
 
 
+QUAD_SIDES = ('side3', 'side4')
+SIDES = ('left', 'right') + QUAD_SIDES
+
+
 def select_audio(side, role):
     """Point the session at its audio endpoint."""
     here = Path(__file__).resolve()
     root = here.parents[2]
+    if side in QUAD_SIDES:
+        # QuadPlex (experimental): side3 and side4 use their own endpoint, <root>/audio-side3 or audio-side4, exactly like
+        # Guest's, and never the shared server. Where the endpoint is missing or does not come up, no server is handed
+        # over and the launcher gives the side a private silent one: Steam aborts when there is no Pulse server at all.
+        os.environ.pop('DOSPLEX_AUDIO_SERVER', None)
+        os.environ.pop('DOSPLEX_GUEST_AUDIO_SERVER', None)
+        try:
+            server = wait_guest_audio(root / ('audio-' + side), here.with_name('dosplex-audio-router.py'), side)
+        except RuntimeError as error:
+            print('dosplex audio: ' + str(error) + '; ' + side + ' is silent', file=sys.stderr)
+            server = None
+        if server:
+            os.environ['DOSPLEX_GUEST_AUDIO_SERVER'] = server
+        return
     if role == 'guest':
         # Guest is never handed the shared server, whatever the caller exported.
         os.environ.pop('DOSPLEX_AUDIO_SERVER', None)
@@ -255,7 +273,7 @@ def select_audio(side, role):
 
 
 def main():
-    if len(sys.argv) != 3 or sys.argv[1] not in ('left', 'right') or os.geteuid() == 0:
+    if len(sys.argv) != 3 or sys.argv[1] not in SIDES or os.geteuid() == 0:
         raise SystemExit('requires an ordinary side user, side and owner')
     home = Path(os.environ['HOME'])
     runtime = Path(os.environ['XDG_RUNTIME_DIR'])

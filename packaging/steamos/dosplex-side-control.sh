@@ -13,7 +13,7 @@ usage() {
 
 resolve_side() {
     case "$1" in
-        left|right)
+        left|right|side3|side4)
             printf '%s\n' "$1"
             ;;
         primary)

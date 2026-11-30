@@ -10,6 +10,7 @@
 // With --no-fractional it does not ask for a fractional scale (a client that cannot).
 // With --late-fractional N it asks for it only after it has handled N configures, as a nested KWin can.
 // With --map-delay MS (after --kwin) it waits that long before attaching its first buffer, as a real KWin does.
+// With --app-id ID the toplevel carries that application id (default kwin_wayland).
 // With --kwin it also models KWin's nested backend: preferred_scale is only remembered, and it is applied
 // on the next toplevel configure with a size (the first one included), as mode = size * scale. It then
 // attaches a buffer of that mode size with a wp_viewporter destination of the configured size and prints
@@ -58,6 +59,7 @@ static int want_pointer;
 static int kwin;
 static int map_delay_ms; /* --map-delay MS: the first buffer is attached that long after the first configure */
 static int want_fractional = 1; /* 0 with --no-fractional */
+static const char *app_id = "kwin_wayland"; /* --app-id */
 static int late_fractional;     /* --late-fractional N: the fractional-scale object comes after N configures */
 static int configures_handled;
 static struct wp_fractional_scale_v1 *fractional_scale;
@@ -228,6 +230,7 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[i], "--no-fractional")) want_fractional = 0;
         else if (!strcmp(argv[i], "--late-fractional") && i + 1 < argc) late_fractional = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--kwin")) kwin = 1;
+        else if (!strcmp(argv[i], "--app-id") && i + 1 < argc) app_id = argv[++i];
         else if (!strcmp(argv[i], "--pointer")) want_pointer = 1;
         else if (!strcmp(argv[i], "--map-delay") && i + 1 < argc) map_delay_ms = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--frames") && i + 1 < argc) frames_wanted = atoi(argv[++i]);
@@ -254,7 +257,7 @@ int main(int argc, char **argv) {
     xdg_surface_add_listener(xs, &xs_listener, NULL);
     struct xdg_toplevel *tl = xdg_surface_get_toplevel(xs);
     xdg_toplevel_add_listener(tl, &tl_listener, NULL);
-    xdg_toplevel_set_app_id(tl, "kwin_wayland");
+    xdg_toplevel_set_app_id(tl, app_id);
     wl_surface_commit(surface);
     puts("ready");
     fflush(stdout);

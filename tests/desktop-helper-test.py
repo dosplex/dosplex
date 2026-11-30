@@ -396,5 +396,92 @@ class KeyboardFit(unittest.TestCase):
             self.assertIn('rules=aaa,bbb,%s' % OSK_ID, first)
 
 
+class RepairActivity(unittest.TestCase):
+    """The current activity of KDE's activity manager, which a desktop of an older DosPlex overwrote."""
+    REAL = '54d9aaaa-0000-4000-8000-000000000001'
+    OTHER = '2b90bbbb-0000-4000-8000-000000000002'
+
+    def home(self, config='[activities]\n%s=Default\n' % REAL, state='[main]\ncurrentActivity=%s\n' % OTHER):
+        temporary = tempfile.TemporaryDirectory(prefix='dosplex-activity-')
+        self.addCleanup(temporary.cleanup)
+        home = Path(temporary.name)
+        (home / '.config').mkdir()
+        (home / '.local/state').mkdir(parents=True)
+        if config is not None:
+            (home / '.config/kactivitymanagerdrc').write_text(config)
+        if state is not None:
+            (home / '.local/state/kactivitymanagerdstaterc').write_text(state)
+        return home, home / '.local/state/kactivitymanagerdstaterc'
+
+    def command(self, home):
+        done = subprocess.run([sys.executable, str(HELPER), 'repair-activity', str(home)], capture_output=True, text=True)
+        self.assertEqual((done.returncode, done.stderr), (0, ''))
+        return done.stdout
+
+    def test_a_foreign_activity_becomes_the_only_real_one_and_the_other_lines_stay(self):
+        home, state = self.home(state='# kept\n[Other]\nx=1\n\n[main]\nfoo=bar\ncurrentActivity=%s\nbaz=2\n' % self.OTHER)
+        state.chmod(0o640)
+        self.assertEqual(self.command(home), 'changed\n')
+        self.assertEqual(state.read_text(), '# kept\n[Other]\nx=1\n\n[main]\nfoo=bar\ncurrentActivity=%s\nbaz=2\n'
+                         % self.REAL)
+        self.assertEqual(stat.S_IMODE(state.stat().st_mode), 0o640)
+        self.assertEqual(self.command(home), '')
+
+    def test_a_foreign_activity_is_removed_when_there_are_two_real_ones_or_none(self):
+        for config in ('[activities]\na=A\nb=B\n', '[activities]\n', '[Other]\nx=1\n'):
+            home, state = self.home(config=config, state='[main]\nfoo=bar\ncurrentActivity=%s\n' % self.OTHER)
+            self.assertEqual(self.command(home), 'changed\n', config)
+            self.assertEqual(state.read_text(), '[main]\nfoo=bar\n', config)
+
+    def test_a_state_that_is_right_is_not_written_again(self):
+        for text in ('[main]\ncurrentActivity=%s\n' % self.REAL, '[main]\nfoo=bar\n', '[Other]\ncurrentActivity=x\n', ''):
+            home, state = self.home(state=text)
+            before = state.stat()
+            os.utime(state, ns=(before.st_atime_ns, before.st_mtime_ns - 10 ** 10))
+            before = state.stat()
+            self.assertEqual(self.command(home), '', text)
+            after = state.stat()
+            self.assertEqual((after.st_ino, after.st_mtime_ns), (before.st_ino, before.st_mtime_ns), text)
+            self.assertEqual(state.read_text(), text)
+
+    def test_missing_files_links_and_big_files_are_left_alone(self):
+        home, state = self.home(state=None)
+        self.assertEqual(self.command(home), '')
+        self.assertFalse(state.exists())
+        home, state = self.home(config=None)
+        self.assertEqual(self.command(home), '')
+        self.assertIn(self.OTHER, state.read_text())
+        # A link in place of the state file, of the config file, or of a folder on the way.
+        for target in ('.local/state/kactivitymanagerdstaterc', '.config/kactivitymanagerdrc'):
+            home, state = self.home()
+            path = home / target
+            real = path.with_name('real')
+            path.rename(real)
+            path.symlink_to(real)
+            self.assertEqual(self.command(home), '', target)
+            self.assertIn(self.OTHER if 'state' in target else self.REAL, real.read_text())
+        home, state = self.home()
+        elsewhere = home / 'elsewhere'
+        (home / '.local/state').rename(elsewhere)
+        (home / '.local/state').symlink_to(elsewhere)
+        self.assertEqual(self.command(home), '')
+        self.assertIn(self.OTHER, (elsewhere / 'kactivitymanagerdstaterc').read_text())
+        # Anything above 64 KiB, in either file.
+        big = '[main]\ncurrentActivity=%s\n' % self.OTHER + '#' * (100 * 1024) + '\n'
+        home, state = self.home(state=big)
+        self.assertEqual(self.command(home), '')
+        self.assertEqual(state.read_text(), big)
+        home, state = self.home(config='[activities]\n%s=Default\n' % self.REAL + '#' * (100 * 1024) + '\n')
+        self.assertEqual(self.command(home), '')
+        self.assertIn(self.OTHER, state.read_text())
+
+    def test_the_mode_of_the_state_file_stays(self):
+        home, state = self.home()
+        state.chmod(0o600)
+        self.assertEqual(self.command(home), 'changed\n')
+        self.assertEqual(stat.S_IMODE(state.stat().st_mode), 0o600)
+        self.assertEqual(sorted(path.name for path in state.parent.iterdir()), [state.name])
+
+
 if __name__ == '__main__':
     unittest.main()

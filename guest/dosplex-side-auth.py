@@ -37,7 +37,7 @@ SESSION_SCRIPT = os.environ.get(
     if DEFAULT_SESSION_SCRIPT.exists()
     else "/usr/local/libexec/dosplex-user-side-session.sh",
 )
-VALID_SIDES = {"left", "right"}
+VALID_SIDES = {"left", "right", "side3", "side4"}
 LOGOUT_TIMEOUT_SECONDS = 25
 
 
@@ -179,7 +179,7 @@ def side_status(side):
 
 def require_side(side):
     if side not in VALID_SIDES:
-        fail("side must be left or right")
+        fail("side must be left, right, side3 or side4")
 
 
 def authenticate(username, password):
@@ -296,17 +296,19 @@ def serialized_claim(operation):
 def require_exclusive_identity(side, user):
     # Steam storage and Wayland admission are keyed by OS identity. Two side
     # claims must never share a UID, including different names for the same UID.
-    other = load_state("right" if side == "left" else "left")
-    if not other:
-        return
-    if other["owner"] == user.pw_name:
-        fail("this local profile is already assigned to the other side")
-    try:
-        other_user = pwd.getpwnam(other["owner"])
-    except KeyError:
-        fail("the other side's local profile is missing; recovery is required")
-    if other_user.pw_uid == user.pw_uid:
-        fail("this local identity is already assigned to the other side")
+    # QuadPlex has four sides: every other side is checked, not just "the other".
+    for other_side in sorted(VALID_SIDES - {side}):
+        other = load_state(other_side)
+        if not other:
+            continue
+        if other["owner"] == user.pw_name:
+            fail("this local profile is already assigned to another side")
+        try:
+            other_user = pwd.getpwnam(other["owner"])
+        except KeyError:
+            fail("another side's local profile is missing; recovery is required")
+        if other_user.pw_uid == user.pw_uid:
+            fail("this local identity is already assigned to another side")
 
 
 @serialized_claim
@@ -478,17 +480,17 @@ def main():
         return
     if command == "auto-login":
         if len(sys.argv) != 4:
-            fail("usage: auto-login <left|right> <username>")
+            fail("usage: auto-login <left|right|side3|side4> <username>")
         auto_login_side(sys.argv[2], sys.argv[3])
         return
     if command == "login":
         if len(sys.argv) != 4:
-            fail("usage: login <left|right> <username>; password is read from stdin")
+            fail("usage: login <left|right|side3|side4> <username>; password is read from stdin")
         login_side(sys.argv[2], sys.argv[3], read_password())
         return
     if command == "logout":
         if len(sys.argv) not in (3, 5):
-            fail("usage: logout <left|right> [<owner> <instance>]")
+            fail("usage: logout <left|right|side3|side4> [<owner> <instance>]")
         logout_side(sys.argv[2], *(sys.argv[3:] if len(sys.argv) == 5 else []))
         return
 

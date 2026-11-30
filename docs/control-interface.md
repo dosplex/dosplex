@@ -79,6 +79,12 @@ Starting takes up to two minutes, so both run in the background as a transient s
 and they give these codes instead: `not-installed`, `interrupted`, `refused`, `busy`, `already-running` (start),
 `not-running` (stop).
 
+`dosplex control stop --to-desktop` also switches SteamOS to Desktop mode for the main player once DosPlex is off,
+whatever mode DosPlex started from (through `steamosctl`, as the stop of a start from Desktop mode does). The
+operation's last note says `Switching SteamOS to Desktop mode.`; if the switch fails, the stop still counts as done
+and the note says so and names the way by hand (Steam menu, Power, Switch to Desktop). The flag is the only argument
+`stop` takes; `dosplex stop --to-desktop` does the same in a terminal.
+
 ### `dosplex control operation ID`
 
 Reads an operation. `ok` with `data.operation`, or `not-found`.

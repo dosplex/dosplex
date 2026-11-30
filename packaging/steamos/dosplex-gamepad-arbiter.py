@@ -286,7 +286,7 @@ def runtime_state():
                 or state.get("primary_side") not in ("left", "right")
                 or state.get("guest_side") not in ("left", "right")
                 or state["primary_side"] == state["guest_side"]
-                or state.get("overlay_owner") not in ("left", "right")
+                or state.get("overlay_owner") not in ("left", "right", "side3", "side4")   # (side3 and side4: QuadPlex)
                 or state.get("output_connected") is not True):
             return None
         return state

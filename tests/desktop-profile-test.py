@@ -41,7 +41,7 @@ SHIM = ROOT / 'packaging/steamos/steamos-session-select-shim.sh'
 BASH = shutil.which('bash')
 # What the two shell functions run: the tools they use, and nothing else from the host (a host with KDE
 # must not lend them its own kwriteconfig6).
-TOOLS = ('cat', 'chmod', 'cp', 'date', 'dirname', 'ln', 'mkdir', 'rm')
+TOOLS = ('cat', 'chmod', 'cp', 'date', 'dirname', 'id', 'ln', 'mkdir', 'rm')
 
 KWINRC = ('[Compositing]\nBackend=OpenGL\n\n'
           '[Xwayland]\nScale=2\nXwaylandEisNoPrompt=false\n\n'
@@ -63,6 +63,7 @@ class Profile:
               + shell_function('set_desktop_setting') + shell_function('prepare_desktop_profile') +
               'prepare_desktop_profile\n'
               "printf '%s\\0' \"XDG_CONFIG_HOME=$XDG_CONFIG_HOME\" \"XDG_DATA_HOME=$XDG_DATA_HOME\" "
+              "\"XDG_STATE_HOME=${XDG_STATE_HOME-unset}\" "
               "\"XDG_CONFIG_DIRS=$XDG_CONFIG_DIRS\" \"XDG_MENU_PREFIX=$XDG_MENU_PREFIX\" \"PATH=$PATH\" "
               "\"desktop_scale=$desktop_scale\" \"desktop_scale_reason=$desktop_scale_reason\"\n")
 
@@ -117,6 +118,18 @@ class Profile:
 
 
 class LauncherProfile(unittest.TestCase):
+    def test_a_launch_puts_right_the_activity_an_older_desktop_overwrote_and_says_so_once(self):
+        run = Profile(self)
+        (run.home / '.config').mkdir()
+        (run.home / '.local/state').mkdir(parents=True)
+        (run.home / '.config/kactivitymanagerdrc').write_text('[activities]\n54d9=Default\n')
+        state = run.home / '.local/state/kactivitymanagerdstaterc'
+        state.write_text('[main]\ncurrentActivity=2b90\n')
+        first = run.succeed()
+        self.assertEqual(state.read_text(), '[main]\ncurrentActivity=54d9\n')
+        self.assertEqual(first.stderr.count("KDE's current desktop activity was reset for"), 1, first.stderr)
+        self.assertEqual(run.succeed().stderr, '')
+
     def test_the_first_launch_builds_the_profile_in_the_home_of_the_side_user(self):
         run = Profile(self)
         done = run.succeed()
@@ -124,6 +137,10 @@ class LauncherProfile(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(directory.stat().st_mode), 0o700, directory)
         self.assertEqual(done.values['XDG_CONFIG_HOME'], str(run.config))
         self.assertEqual(done.values['XDG_DATA_HOME'], str(run.data))
+        # KDE's own state (the current activity of SteamOS's desktop among it) stays out of the player's real one.
+        self.assertEqual(done.values['XDG_STATE_HOME'], str(run.profile / 'state'))
+        self.assertEqual(stat.S_IMODE((run.profile / 'state').stat().st_mode), 0o700)
+        self.assertIn(str(run.home / '.local/share/dosplex/desktop/state'), run.log.read_text())
         # The defaults stay under the session runtime, and nothing else of the profile does.
         self.assertEqual(done.values['XDG_CONFIG_DIRS'], str(run.runtime / 'desktop-defaults'))
         self.assertEqual(sorted(entry.name for entry in run.runtime.iterdir()), ['desktop-bin', 'desktop-defaults'])
@@ -168,7 +185,7 @@ class LauncherProfile(unittest.TestCase):
                 self.assertRegex(log[0], r'^\[[0-9T:+-]+\] side=left owner=tester payload=desktop$')
                 self.assertEqual(log[1], 'desktop output=%sx%s scale=%s reason=default for %sx%s'
                                  % (width, height, scale, width, height))
-                self.assertEqual(log[2], 'desktop config=%s data=%s' % (run.config, run.data))
+                self.assertEqual(log[2], 'desktop config=%s data=%s state=%s' % (run.config, run.data, run.profile / 'state'))
                 self.assertEqual(log[3], 'desktop scale report: no supervisor control socket')
                 self.assertEqual(len(log), 4)
 
@@ -768,6 +785,8 @@ class LauncherSource(unittest.TestCase):
         self.assertNotIn('desktop-data', self.text)
         self.assertIn('export XDG_CONFIG_HOME="$desktop_root/config"', body)
         self.assertIn('export XDG_DATA_HOME="$desktop_root/data"', body)
+        self.assertIn('export XDG_STATE_HOME="$desktop_root/state"', body)
+        self.assertIn('"$desktop_root/data" "$desktop_root/state"', body)
         self.assertIn('export XDG_CONFIG_DIRS="$XDG_RUNTIME_DIR/desktop-defaults"', body)
         self.assertIn('${DOSPLEX_DESKTOP_CONFIG_ROOT:-$home_dir/.local/share/dosplex/desktop}', body)
         self.assertIn('mkdir -p -m 700 "$desktop_root" "$desktop_root/config" "$desktop_root/data"', body)
@@ -793,6 +812,7 @@ class LauncherSource(unittest.TestCase):
         # the user; the folders are taken before that.
         body = shell_function('launch_desktop_session')
         self.assertEqual(self.text.count('export XDG_DATA_HOME='), 1)
+        self.assertEqual(self.text.count('export XDG_STATE_HOME="$desktop_root/state"'), 1)
         self.assertLess(body.index('\n  add_flatpak_exports\n'), body.index('\n  prepare_desktop_profile\n'))
 
     def test_nothing_in_the_desktop_launch_replaces_xdg_data_dirs_or_path(self):

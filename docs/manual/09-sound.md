@@ -12,6 +12,8 @@ Open **Audio**. Claim an output (TV/HDMI, speakers or headset) and, if you want,
 - A microphone claim is not kept. Claim it again after a restart.
 - Guest's Steam shows only **DosPlex sound** and **DosPlex microphone**. Steam's audio settings cannot change the real devices.
 - A long list has **Next** and **Previous**.
+- With only a controller you can reach **Use own output** and **Join shared speakers** with the D-pad.
+- A gamepad on USB with a sound card of its own, such as a DualShock or DualSense, gives that card to its owner: the owner hears through it, and the other player is kept off it. It is the owner's microphone too when they have none of their own. A gamepad on Bluetooth has no such card.
 
 ## Shared speakers
 

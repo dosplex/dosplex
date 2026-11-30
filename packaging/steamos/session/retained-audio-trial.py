@@ -67,7 +67,23 @@ def enroll_guest(root,tx,router):
     if not tx.get('guest_user'):return []
     directory=root/'audio-guest'
     router.GuestEndpoint(directory,owner=pwd.getpwnam(tx['guest_user'])).prepare()
-    return ['DOSPLEX_RIGHT_USER='+tx['guest_user'],'DOSPLEX_GUEST_AUDIO_DIR='+str(directory)]
+    return ['DOSPLEX_RIGHT_USER='+tx['guest_user'],'DOSPLEX_GUEST_AUDIO_DIR='+str(directory),*enroll_quad(root,tx,router)]
+
+
+def enroll_quad(root,tx,router):
+    """QuadPlex (experimental): the same for the accounts of side3 and side4, in <root>/audio-side3 and audio-side4.
+
+    Their Steam talks to its own endpoint like Guest's; the session script keeps its private silent server only for
+    the moment when the endpoint is not there. Without quad_users this is empty and nothing differs."""
+    users=tx.get('quad_users') or []
+    if not users:return []
+    if len(users)!=2:raise ValueError('QuadPlex takes two extra accounts')
+    result=[]
+    for side,user in zip(('side3','side4'),users):
+        directory=root/('audio-'+side)
+        router.GuestEndpoint(directory,side=side,owner=pwd.getpwnam(user)).prepare()
+        result+=['DOSPLEX_'+side.upper()+'_USER='+user,'DOSPLEX_'+side.upper()+'_AUDIO_DIR='+str(directory)]
+    return result
 
 
 def socket_command(tx,endpoint,proxy_unit):
@@ -102,6 +118,7 @@ def run(root,action,simulated=True):
     txpath=root/'transaction.json';tx=json.loads(txpath.read_text())
     router=load(root/'bundle/libexec/dosplex-audio-router.py')
     router.SERVER_USER=tx['main_user'];router.SIDE_ROOT=root/'sides';router.STATE_PATH=root/'audio-routes.json'
+    if tx.get('quad_users'):router.enable_quadplex()   # buses, routes and endpoints of side3 and side4 too
     journal=root/'audio-trial.json';unit='dosplex-audio-'+tx['id']+'.service'
     if action=='prepare':
         if journal.exists():

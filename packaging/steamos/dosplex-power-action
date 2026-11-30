@@ -24,7 +24,10 @@ stage, and the compositor takes its progress panel down and says so. That copy t
      whose Steam is not there is not asked: `steam -shutdown` can start a Steam when none runs,
   b) asks that side's supervisor for its orderly stop (request-stop) as soon as its Steam is gone or the wait
      is over, Guest's side first when both are ready (a supervisor starts a side again whose Steam exited,
-     unless it was asked to stop), which stops whatever is left of the side's unit,
+     unless it was asked to stop), which stops whatever is left of the side's unit. For a side whose Steam
+     was asked in a) the request carries `--steam-asked`, and its supervisor then stops the unit at once instead
+     of asking that Steam to quit a second time (and waiting again for one that ignored the first ask); a side
+     that was not asked keeps the supervisor's own ask,
   c) waits for each side's session.json to say it stopped (45 s per side),
   d) stops DosPlex: `dosplex stop` when the installed state names this trial, otherwise the trial's own
      `root-session-trial.py recover --root`, at most 600 s (recover alone may take 300 s inside dosplex
@@ -70,7 +73,15 @@ import uuid
 
 ACTIONS = ('suspend', 'reboot', 'poweroff', 'stop', 'close')
 TRIAL_NAME = re.compile(r'dosplex-trial-[0-9a-f]{32}')
-UNIT_NAME = re.compile(r'dosplex-session-(?:left|right)-[0-9a-f]{32}\.service')
+UNIT_NAME = re.compile(r'dosplex-session-(?:left|right|side3|side4)-[0-9a-f]{32}\.service')
+# QuadPlex (experimental): side3 and side4 are closed too when they have a session (they have none otherwise).
+QUAD_SIDES = ('side3', 'side4')
+
+
+def default_sides(side_root):
+    """Guest, Main, and the QuadPlex sides that have a session file in this trial."""
+    quad = [side for side in QUAD_SIDES if side_root is not None and (Path(side_root) / side / 'session.json').is_file()]
+    return ['right', 'left'] + quad
 USER_NAME = re.compile(r'[a-z_][a-z0-9_-]{0,31}')
 # A supervisor that wrote one of these has left its side's loop for good.
 FINISHED = ('stopped', 'cleanup_failed', 'exited')
@@ -443,10 +454,11 @@ class SteamQuit:
             self.output = None
 
 
-def request_stop(side, supervisor, environment):
-    """The supervisor's orderly stop of one side. True when the request was written."""
-    return run_logged([sys.executable, supervisor, 'request-stop', side], side + ' request-stop', 30,
-                      env=environment) == 0
+def request_stop(side, supervisor, environment, steam_asked=False):
+    """The supervisor's orderly stop of one side. True when the request was written. `steam_asked` tells the
+    supervisor that step a asked this side's Steam to quit, so that it does not ask (and wait) a second time."""
+    return run_logged([sys.executable, supervisor, 'request-stop', side] + (['--steam-asked'] if steam_asked else []),
+                      side + ' request-stop', 30, env=environment) == 0
 
 
 def close_sides(side_root, args):
@@ -458,7 +470,7 @@ def close_sides(side_root, args):
     environment = dict(os.environ, DOSPLEX_SIDE_ROOT=str(side_root))
     environment.pop('SUDO_UID', None)  # root asks for both sides; the supervisor limits a sudo caller to one
     waiting = {}
-    for side in (getattr(args, 'side', None) or ('right', 'left')):
+    for side in (getattr(args, 'side', None) or default_sides(side_root)):
         session = read_session(side_root / side / 'session.json')
         if finished(session):
             log('%s: no running supervisor (%s)' % (side, (session or {}).get('lifecycle', 'no session.json')))
@@ -470,8 +482,8 @@ def close_sides(side_root, args):
     while waiting:
         for side in list(waiting):
             if waiting[side].done():
-                del waiting[side]
-                if request_stop(side, args.supervisor, environment):
+                asked_steam = waiting.pop(side).outcome != 'nothing'
+                if request_stop(side, args.supervisor, environment, asked_steam):
                     asked.append(side)
         if waiting:
             time.sleep(POLL_SECONDS)
@@ -589,7 +601,7 @@ def close_only(args, here):
         (str(trial_root / 'sides') if trial_root else SIDE_ROOT)
     if not args.supervisor:
         args.supervisor = str(bundle / 'bin/dosplex-side-supervisor.py')
-    sides = args.side if args.side else ['right', 'left']
+    sides = args.side if args.side else default_sides(side_root)
     if args.steam_only:
         log('close: steam only, sides %s' % ', '.join(sides))
         waiting = {}
@@ -660,7 +672,7 @@ def main(argv=None):
     parser.add_argument('--trial-root', default='', help=argparse.SUPPRESS)
     parser.add_argument('--side-root', default='', help=argparse.SUPPRESS)
     parser.add_argument('--supervisor', default='', help=argparse.SUPPRESS)
-    parser.add_argument('--side', choices=['left', 'right'], action='append', default=[],
+    parser.add_argument('--side', choices=['left', 'right', 'side3', 'side4'], action='append', default=[],
                         help='handle only this side (repeatable)')
     parser.add_argument('--steam-only', action='store_true',
                         help='ask Steam to quit and wait; do nothing else')

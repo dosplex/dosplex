@@ -1022,7 +1022,7 @@ class LibraryUnits(Channeled):
     def old_library(self, **state):
         """A device with release one and the library turned on by an earlier release: the state entry, no units."""
         self.library_releases()
-        world = self.installed('library-one')
+        world = self.installed('library-one', '--no-library')     # an install turns the library on; this device had it from earlier
         path = world.tree / 'var/lib/dosplex/state.json'
         path.write_text(json.dumps(dict(world.state(), game_store=self.PLACE, **state)))
         _, url = self.channel(world, ['library-one', 'library-two'])

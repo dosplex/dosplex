@@ -153,7 +153,10 @@ class Supervised:
             self.errors.append(error)
 
     def finish(self):
+        # Wait for the supervisor: its last act is the session's stop(), which writes into the log that the
+        # environment names at that moment. Left running, it wrote that line into the next test's log.
         self.stop_event.set()
+        self.thread.join(timeout=15)
 
     def wait(self, condition, what, seconds=10):
         end = time.monotonic() + seconds
@@ -171,11 +174,14 @@ class Supervised:
         self.thread.join(timeout=15)
         return not self.thread.is_alive() and not self.errors
 
-    def request_stop(self):
-        """Ask for the stop the way `request-stop` does: the stop file with this supervisor's instance."""
+    def request_stop(self, steam_asked=False):
+        """Ask for the stop the way `request-stop` does: the stop file with this supervisor's instance. With
+        steam_asked it carries the mark that `request-stop --steam-asked` adds."""
         state = self.snapshot()
-        (self.directory / 'stop').write_text(json.dumps(
-            {'instance': state['instance'], 'side': 'left', 'owner': state['owner']}) + '\n')
+        request = {'instance': state['instance'], 'side': 'left', 'owner': state['owner']}
+        if steam_asked:
+            request['steam_asked'] = True
+        (self.directory / 'stop').write_text(json.dumps(request) + '\n')
         self.thread.join(timeout=15)
         return not self.thread.is_alive() and not self.errors
 
@@ -219,6 +225,21 @@ class SideSupervisorSteamQuitTests(unittest.TestCase):
         run = self.running(helper_source=HELPER_SOURCE)
         self.assertTrue(run.request_stop())
         self.assertEqual(run.helper_entries(), [self.ask(run, 9), ['session.stop']])
+
+    def test_a_stop_marked_as_already_asked_does_not_ask_steam_again(self):
+        # The power helper asked this Steam in its step a) and then asked for the stop: no second ask, no second wait.
+        run = self.running(helper_source=HELPER_SOURCE)
+        self.assertTrue(run.request_stop(steam_asked=True))
+        self.assertEqual(run.helper_entries(), [['session.stop']])
+        self.assertIn('already asked', run.said.getvalue())
+
+    def test_a_restart_request_is_not_taken_for_an_asked_stop(self):
+        run = self.running(helper_source=HELPER_SOURCE)
+        (run.directory / 'stop').write_text(json.dumps({'instance': 'f' * 32, 'side': 'left', 'owner': 'tester',
+                                                        'steam_asked': True}) + '\n')
+        (run.directory / 'restart').write_text('a restart request\n')
+        run.wait(lambda: len(FakeSession.created) >= 2 and FakeSession.created[1].started, 'the side to start again')
+        self.assertEqual(run.helper_entries(), [self.ask(run, 7), ['session.stop']])
 
     def test_a_signal_stops_at_once_and_asks_nobody(self):
         # systemd is taking the unit down (a stop, a recovery, a compositor that is gone): nothing waits for Steam.

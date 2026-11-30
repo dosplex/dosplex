@@ -2255,6 +2255,84 @@ class GivenLibraries(DiskWorld):
         self.assertEqual(len(store.read_disks(self.primary)), 1)
 
 
+class ListedLibraryOwner(GivenLibraries):
+    """A listed folder counts as the account's library only when it and its steamapps belong to the account."""
+
+    def setUp(self):
+        super().setUp()
+        self.foreign = set()
+        patcher = patch.object(store, 'owned_by', lambda info, uid: info.st_ino not in self.foreign and info.st_uid == uid)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def library(self, name, owner=True, steamapps=True):
+        folder = self.usb / name
+        (folder / 'steamapps').mkdir(parents=True)
+        if not owner:
+            self.foreign.add(os.stat(folder).st_ino)
+        if not steamapps:
+            self.foreign.add(os.stat(folder / 'steamapps').st_ino)
+        return folder
+
+    def list_only(self, *folders):
+        entries = {'0': {'path': str(self.steam)}}
+        entries.update({str(number): {'path': str(folder)} for number, folder in enumerate(folders, 1)})
+        (self.steam / 'steamapps/libraryfolders.vdf').write_text(depot.vdf_dumps('libraryfolders', entries))
+
+    def test_a_listed_folder_of_the_account_is_its_library(self):
+        own = self.library('own')
+        self.list_only(own)
+        self.assertEqual(store.resolve_library(self.disk, 'guest', self.entry), (own, own))
+
+    def test_a_foreign_folder_is_skipped_and_the_next_one_of_the_account_is_taken(self):
+        other, own = self.library('other', owner=False), self.library('own')
+        self.list_only(other, own)
+        skipped = []
+        self.assertEqual(store.resolve_library(self.disk, 'guest', self.entry, skipped), (own, own))
+        self.assertEqual(skipped, [f"{other} is on guest's library list but belongs to another account; it is not used"])
+
+    def test_a_steamapps_of_another_account_in_a_folder_of_the_account_is_skipped(self):
+        mixed = self.library('mixed', steamapps=False)
+        self.list_only(mixed)
+        self.assertIsNone(store.resolve_library(self.disk, 'guest', self.entry))
+
+    def test_a_steamapps_that_is_a_link_is_skipped(self):
+        folder = self.usb / 'linked'
+        folder.mkdir()
+        (self.usb / 'elsewhere').mkdir()
+        (folder / 'steamapps').symlink_to(self.usb / 'elsewhere')
+        self.list_only(folder)
+        self.assertIsNone(store.resolve_library(self.disk, 'guest', self.entry))
+
+    def test_a_path_through_a_link_is_judged_by_the_folder_it_names(self):
+        own = self.library('own')
+        (self.usb / 'way').symlink_to(own)
+        self.list_only(self.usb / 'way')
+        self.assertEqual(store.resolve_library(self.disk, 'guest', self.entry), (self.usb / 'way', self.usb / 'way'))
+
+    def test_only_a_foreign_folder_gives_no_library_and_the_report_says_why(self):
+        other = self.library('other', owner=False)
+        self.list_only(other)
+        skipped = []
+        self.assertIsNone(store.resolve_library(self.disk, 'guest', self.entry, skipped))
+        self.assertEqual(len(skipped), 1)
+        with self.assertRaisesRegex(store.StoreError, 'has no Steam library on this disk; .*other is on guest.s library list '
+                                                      'but belongs to another account; it is not used'):
+            store.resolve_side(self.disk, 'guest', self.entry)
+
+    def test_the_given_library_still_resolves_listed_through_the_bind_and_as_the_fallback(self):
+        self.provision()
+        self.assertEqual(store.resolve_library(self.disk, 'guest', self.entry), (self.visible, self.real))
+        self.list_only()            # the bind is gone after a reboot and the list lost the entry
+        self.assertEqual(store.resolve_library(self.disk, 'guest', self.entry), (self.visible, self.real))
+
+    def test_the_given_library_is_not_the_fallback_when_it_is_not_the_accounts(self):
+        self.provision()
+        self.list_only()
+        self.foreign.add(os.stat(self.real).st_ino)
+        self.assertIsNone(store.resolve_library(self.disk, 'guest', self.entry))
+
+
 class ShareAcrossDisks(DiskWorld):
     def setUp(self):
         super().setUp()

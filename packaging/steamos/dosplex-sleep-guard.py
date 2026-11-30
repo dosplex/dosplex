@@ -65,8 +65,9 @@ import time
 
 LOGIND = 'org.freedesktop.login1'
 # The units of the sides: one for each of Main and Guest, named by the supervisor that runs them.
-SIDE_UNIT = re.compile(r'dosplex-session-(?:left|right)-[0-9a-f]{32}\.service')
-SIDE_PATTERNS = ('dosplex-session-left-*.service', 'dosplex-session-right-*.service')
+SIDE_UNIT = re.compile(r'dosplex-session-(?:left|right|side3|side4)-[0-9a-f]{32}\.service')
+SIDE_PATTERNS = ('dosplex-session-left-*.service', 'dosplex-session-right-*.service',
+                 'dosplex-session-side3-*.service', 'dosplex-session-side4-*.service')
 # The jobs that systemd has while the system goes to sleep, from the moment logind starts the sleep until it is awake.
 SLEEP_JOB = re.compile(r'(?:sleep|suspend|hibernate|hybrid-sleep|suspend-then-hibernate)\.target'
                        r'|systemd-(?:suspend|hibernate|hybrid-sleep|suspend-then-hibernate)\.service')

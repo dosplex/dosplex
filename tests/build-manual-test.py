@@ -22,7 +22,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 PROGRAM = ROOT / 'tools' / 'build-manual.py'
 REAL_MANUAL = ROOT / 'docs' / 'manual'
-CHAPTERS = tuple(range(1, 18))
+CHAPTERS = tuple(range(1, 19))
 
 
 def run_build(source, out, strict=False, target='panel'):

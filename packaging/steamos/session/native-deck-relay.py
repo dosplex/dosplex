@@ -101,13 +101,31 @@ def trusted(path):
         if s.st_uid or s.st_mode&0o022 or stat.S_ISLNK(s.st_mode):raise PermissionError('untrusted relay path')
 
 
+def shown_side(data):
+    """The side of the one session that has the whole screen, or None while several are shown.
+
+    Main's single layout shows Main. In QuadPlex (experimental) a player can have the whole screen too: the layouts
+    guest, player3 and player4. Menus and the capture of every controller belong to that side then."""
+    primary=data.get('primary_side')
+    if primary not in ('left','right'):return None
+    layout=data.get('layout')
+    if layout=='single':return primary
+    if 'side3' in data or layout in ('quad','player3','player4'):
+        if layout=='guest':return 'right' if primary=='left' else 'left'
+        if layout=='player3':return 'side3'
+        if layout=='player4':return 'side4'
+    return None
+
+
 def state(runtime,side):
     path=runtime/'state.json'
     try:
         trusted(path)
         with path.open() as f:s=json.loads(f.read(65537))
         if not isinstance(s,dict) or s.get('primary_side') not in ('left','right'):return False,False
-        if s.get('layout')=='single' and side!=s['primary_side']:return False,False
+        shown=shown_side(s)
+        # Main's controls keep Main's own menu while another player has the whole screen (QuadPlex).
+        if shown is not None and side!=shown and side!=s.get('primary_side'):return False,False
         if not isinstance(s.get('overlay_visible'),bool):return False,False
         overlay=s['overlay_visible'] and s.get('overlay_owner')==side
         # An inactive session must still be able to open its own menu.
@@ -120,19 +138,20 @@ def app_active(runtime, side):
     try:
         path=runtime/'state.json';trusted(path)
         data=json.loads(path.read_text())
-        return (data.get(side,{}).get('activity','active')=='active' and
-                (data.get('layout')!='single' or data.get('primary_side')==side))
+        shown=shown_side(data)
+        return data.get(side,{}).get('activity','active')=='active' and (shown is None or shown==side)
     except (OSError,ValueError):
         return False
 
 
 def overlay_target(runtime, assigned):
-    """The sole visible session owns menus in single-screen mode."""
+    """The sole visible session owns menus in single-screen mode (Main's, or in QuadPlex the player who has the screen)."""
     try:
         path=runtime/'state.json';trusted(path)
         data=json.loads(path.read_text())
-        if data.get('layout')=='single' and data.get('primary_side') in ('left','right'):
-            return data['primary_side']
+        shown=shown_side(data)
+        # Main's controls always open Main's menu: it is how Main comes back from another player's full screen.
+        if shown is not None and assigned!=data.get('primary_side'):return shown
     except (OSError,ValueError):
         pass
     return assigned

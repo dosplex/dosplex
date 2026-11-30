@@ -16,11 +16,11 @@ import sys
 def _committed(path, side):
     """Validate one side of a state file: (state, entry, (width, height, game_width, game_height,
     scale_mode, display_revision, layout))."""
-    if side not in ("left", "right"):
+    if side not in ("left", "right", "side3", "side4"):
         raise ValueError("invalid side")
     state = json.loads(Path(path).read_text())
     layout = state["layout"]
-    if layout not in ("single", "vertical", "horizontal", "guest"):
+    if layout not in ("single", "vertical", "horizontal", "guest", "quad", "player3", "player4"):
         raise ValueError("invalid layout")
     entry = state[side]
     values = [entry["width"], entry["height"],
@@ -61,7 +61,7 @@ def read_contract(path, side):
 if __name__ == "__main__":
     try:
         if len(sys.argv) != 3:
-            raise ValueError("usage: dosplex-display-state.py STATE_FILE left|right")
+            raise ValueError("usage: dosplex-display-state.py STATE_FILE left|right|side3|side4")
         print(*read_configuration(sys.argv[1], sys.argv[2]))
     except (OSError, ValueError, KeyError, TypeError) as error:
         print(f"Cannot read DosPlex display configuration: {error}", file=sys.stderr)

@@ -36,12 +36,18 @@ COMPOSITOR_FLAGS = ('-b', 'x11', '-s', '--host-keyboards', '--allow-power', '--b
 # A release starts without them (TRL-09); `dosplex start` turns them on only where root has put the
 # engineering marker (see docs/testing.md).
 TEST_HOOK_FLAG = '--test-hooks'
+# QuadPlex: four sides, one per quadrant (start(quad_users=[name3, name4])); update-retained-session.py repeats this.
+QUADPLEX_FLAG = '--quadplex'
+QUAD_SIDES = ('side3', 'side4')
+SIDE_NAMES = ('left', 'right') + QUAD_SIDES
 
 
 def compositor_flags(transaction):
     """The compositor's flags for this session: the product's, and the test hooks when the session asked for them."""
     flags = list(COMPOSITOR_FLAGS)
     if transaction.get('test_hooks'): flags.insert(flags.index('-s') + 1, TEST_HOOK_FLAG)
+    # QuadPlex (experimental): only a session that was started with extra accounts gets the flag.
+    if transaction.get('quad_users'): flags.append(QUADPLEX_FLAG)
     return tuple(flags)
 
 
@@ -74,8 +80,30 @@ STEAM_READY_SECONDS = 60
 IDLE_PROBE_SECONDS = 5
 IDLE_PROBE_TRIES = 3
 IDLE_PROBE_PAUSE = .5
+# How long library-leave waits for a Steam of Desktop mode to end after `steam -shutdown`, looking once a second.
+LIBRARY_LEAVE_DESKTOP_SECONDS = 60
 # Where systemd reads units that live only until the next boot (what systemd-run writes its transient units to).
 RUNTIME_UNIT_DIR = Path('/run/systemd/system')
+
+
+# SteamOS's /usr/lib/steamos/steam-short-session-tracker appends one line to this file each time its Steam session
+# stops less than 60 seconds after it started, and repairs Steam (a factory client over the main player's, first-run
+# questions again) when a session starts and the file has 3 or more lines. Stopping the stock Steam here is such a
+# short session, so the mark is cleared once it is confirmed stopped. (Same rules as in tools/dosplex.)
+SHORT_SESSION_MARKS = '/tmp/steamos-short-session-tracker'
+
+
+def clear_short_session_marks(uid, path=SHORT_SESSION_MARKS):
+    """Remove the marks when they are a regular file of this uid. Never opens or follows anything; never raises.
+    True when a file was removed."""
+    try:
+        info = os.lstat(path)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != uid:
+            return False
+        os.unlink(path)
+        return True
+    except OSError:
+        return False
 
 
 def run(args, *, check=True, timeout=30, input=None):
@@ -222,14 +250,14 @@ def bound_children(parent, allowed=()):
     if result.returncode or 'BoundBy' not in fields or fields.get('LoadState') not in ('loaded','masked'):
         raise RuntimeError('cannot observe trial dependencies')
     children=fields['BoundBy'].split()
-    if any(unit not in allowed and not re.fullmatch(r'dosplex-session-(left|right)-[a-f0-9]{32}\.service',unit) for unit in children):
+    if any(unit not in allowed and not re.fullmatch(r'dosplex-session-(left|right|side3|side4)-[a-f0-9]{32}\.service',unit) for unit in children):
         raise RuntimeError('unexpected trial dependency; preserve for inspection')
     return children
 
 
 def journaled_native_units(transaction):
     names=[]
-    fields={'native_relay_unit':'native-relay','native_output_unit':'native-output',
+    fields={'native_relay_unit':'native-relay','native_output_unit':'native-output','native_receiver_watch_unit':'native-receiver-watch',
             'native_controller_unit':'native-controller','native_capture_router_unit':'native-capture',
             'native_slot_guard_unit':'native-slot-guard','controller_broker_unit':'controller-broker',
             'controller_output_unit':'controller-output','audio_trial_unit':'audio','audio_socket_unit':'audio-socket',
@@ -369,6 +397,7 @@ staging.rmdir()
 
 def recover(root):
     trusted_root(root)
+    stop_receiver_watch(root)
     lock_fd=os.open(root/'recovery.lock',os.O_RDWR|os.O_CREAT|os.O_NOFOLLOW|os.O_CLOEXEC,0o600)
     with os.fdopen(lock_fd,'r+') as lock:
         try:
@@ -376,6 +405,16 @@ def recover(root):
         except BlockingIOError:
             raise RuntimeError('recovery already running; retry later')
         return recover_locked(root)
+
+
+def stop_receiver_watch(root):
+    """The receiver watcher holds recovery.lock while it enrolls a slot; a stop in those seconds would find the lock
+    held and give up as if another recovery ran. So it is stopped before the lock is taken (recover_locked checks it is
+    dead). Only the unit of this trial's own name is stopped; anything else is left to recover_locked to refuse."""
+    try:unit=json.loads((root/'transaction.json').read_text()).get('native_receiver_watch_unit')
+    except (OSError,ValueError,AttributeError):return
+    if unit=='dosplex-native-receiver-watch-'+root.name[len('dosplex-trial-'):]+'.service':
+        run(['systemctl','stop',unit],check=False)
 
 
 def recover_locked(root):
@@ -430,6 +469,11 @@ def recover_locked(root):
         if transaction['native_output_unit']!=expected:raise ValueError('unexpected output watcher unit')
         run(['systemctl','stop',expected],check=False)
         if not unit_dead(expected):raise RuntimeError('native output watcher remains active')
+    if transaction.get('native_receiver_watch_unit'):
+        expected='dosplex-native-receiver-watch-'+transaction['id']+'.service'
+        if transaction['native_receiver_watch_unit']!=expected:raise ValueError('unexpected receiver watcher unit')
+        run(['systemctl','stop',expected],check=False)
+        if not unit_dead(expected):raise RuntimeError('native receiver watcher remains active')
     if transaction.get('keep_session'):
         run(as_user(user,'systemctl','--user','stop','dosplex-retained-dev-awake.service'),check=False)
     if transaction.get('native_relay_unit'):
@@ -497,7 +541,7 @@ def recover_locked(root):
     if loopback.is_file():
         spec=importlib.util.spec_from_file_location('side_loopback',loopback)
         pins=importlib.util.module_from_spec(spec);spec.loader.exec_module(pins)
-        for side in ('left','right'):
+        for side in SIDE_NAMES:
             try: pins.unpin(Path('/sys/fs/bpf/dosplex')/side)
             except OSError as error: print('DosPlex recovery: loopback programs of '+side+' remain: '+str(error),file=sys.stderr)
         try: Path('/sys/fs/bpf/dosplex').rmdir()
@@ -796,12 +840,33 @@ def put_game_libraries_away(root,transaction):
     except Exception as error:
         print('DosPlex recovery: shared game store disks not listed, the main store only: '+str(error),file=sys.stderr);stores=[layout]
     for store_layout in stores:
-        for user in (transaction['main_user'],transaction['guest_user']):
+        for user in (transaction['main_user'],transaction['guest_user'],*transaction.get('quad_users',())):
             try:module.unmount(store_layout,user)
             except Exception as error:print('DosPlex recovery: shared game library of '+user+' ('+str(store_layout.root)+'): '+str(error),file=sys.stderr)
 
 
-def start(bundle, manifest, seconds, main_user, guest_user, device_view=False, native_deck=None, native_relay=False, native_test=False, keep_session=False, game_store=None, layout='vertical', test_hooks=False):
+def side_users(main_user, guest_user, quad_users, layout):
+    """The accounts of the sides, Main's and Guest's first and then the two QuadPlex ones, each checked like Guest's:
+    an ordinary uid, a different one from every other side's, and a private home that the account owns."""
+    if quad_users and (len(quad_users) != 2 or layout != 'vertical'):
+        raise ValueError('QuadPlex takes two extra accounts and its own layout')
+    users=[pwd.getpwnam(name) for name in (main_user,guest_user,*quad_users)]
+    if len({u.pw_uid for u in users}) != len(users) or any(u.pw_uid < 1000 for u in users):
+        raise ValueError('distinct ordinary user identities are required' if quad_users else 'two distinct ordinary user identities are required')
+    for user in users:
+        home=Path(user.pw_dir).lstat()
+        if not stat.S_ISDIR(home.st_mode) or home.st_uid != user.pw_uid or home.st_mode & 0o077:
+            raise PermissionError('the home folder '+user.pw_dir+' of '+user.pw_name+' has to be a real folder that is private and owned by '+user.pw_name+' (sudo chown '+user.pw_name+' '+user.pw_dir+'; sudo chmod 700 '+user.pw_dir+')')
+    return users
+
+
+def quad_environment(quad_users):
+    """What the compositor is told about the QuadPlex accounts; nothing without them."""
+    if not quad_users:return {}
+    return {'DOSPLEX_SIDE3_USER':quad_users[0],'DOSPLEX_SIDE4_USER':quad_users[1]}
+
+
+def start(bundle, manifest, seconds, main_user, guest_user, device_view=False, native_deck=None, native_relay=False, native_test=False, keep_session=False, game_store=None, layout='vertical', test_hooks=False, quad_users=None):
     if layout not in LAYOUTS:
         raise ValueError('the layout is one of: ' + ', '.join(LAYOUTS))
     if not 30 <= seconds <= 1800:
@@ -810,13 +875,8 @@ def start(bundle, manifest, seconds, main_user, guest_user, device_view=False, n
         raise ValueError('native Deck experiment requires a side and private device view')
     if native_test and not native_relay:raise ValueError('synthetic native controls require native relay')
     if native_relay and not native_deck:raise ValueError('native relay requires native Deck side')
-    users=[pwd.getpwnam(name) for name in (main_user,guest_user)]
-    if users[0].pw_uid == users[1].pw_uid or any(u.pw_uid < 1000 for u in users):
-        raise ValueError('two distinct ordinary user identities are required')
-    for user in users:
-        home=Path(user.pw_dir).lstat()
-        if not stat.S_ISDIR(home.st_mode) or home.st_uid != user.pw_uid or home.st_mode & 0o077:
-            raise PermissionError('side home must be private and owned by its user')
+    quad_users=list(quad_users or ())
+    users=side_users(main_user,guest_user,quad_users,layout)
     if not wait_idle_steam(main_user,STEAM_READY_SECONDS):
         raise RuntimeError('Steam is not ready: its home screen did not show within '+str(STEAM_READY_SECONDS)+
                            ' seconds. Return to the Steam home screen, wait a minute and try again')
@@ -824,6 +884,9 @@ def start(bundle, manifest, seconds, main_user, guest_user, device_view=False, n
         raise RuntimeError('normal Steam service is not active')
     if run(['pgrep','-u',str(users[1].pw_uid),'-x','steam'],check=False).returncode == 0:
         raise RuntimeError('guest already has Steam running')
+    for extra in users[2:]:
+        if run(['pgrep','-u',str(extra.pw_uid),'-x','steam'],check=False).returncode == 0:
+            raise RuntimeError(extra.pw_name+' already has Steam running')
     spec=importlib.util.spec_from_file_location('integrity',Path(__file__).with_name('session-bundle-integrity.py'))
     integrity=importlib.util.module_from_spec(spec);spec.loader.exec_module(integrity)
     files=integrity.verified_files(bundle,manifest)
@@ -839,6 +902,7 @@ def start(bundle, manifest, seconds, main_user, guest_user, device_view=False, n
         'manifest':manifest,'seconds':seconds,'phase':'staged','device_view_experiment':device_view,
         'native_test_controls':bool(native_test), 'keep_session':bool(keep_session), 'initial_layout':layout,
         'test_hooks':bool(test_hooks)}
+    if quad_users:transaction['quad_users']=quad_users
     if game_store is not None:transaction['game_store']=str(game_store)
     stage_and_arm(root, files, transaction)
     runtime=root/'runtime'
@@ -873,12 +937,15 @@ def start(bundle, manifest, seconds, main_user, guest_user, device_view=False, n
                                ' seconds. Wait until Steam shows its home screen, then try again') from None
         if run(['pgrep','-u',str(users[0].pw_uid),'-x','steam'],check=False).returncode == 0:
             raise RuntimeError('main Steam process remains after service stop')
+        clear_short_session_marks(users[0].pw_uid)     # the mark that stopping the stock Steam just wrote
         game_store_slot(root,transaction)
         if native_deck:
             module = native_module(root)
             plan = module.create(native_deck, users[0 if native_deck == 'left' else 1].pw_uid)
             transaction['native_deck_plan'] = plan
             transaction['steam_input_owners'] = {'left':users[0].pw_uid,'right':users[1].pw_uid}
+            if quad_users:      # (QuadPlex: the accounts of side3 and side4 own controllers too)
+                transaction['steam_input_owners'].update(side3=users[2].pw_uid,side4=users[3].pw_uid)
             save(root, transaction)
             (root/'bundle/libexec/native-deck-plan.json').write_text(json.dumps(plan))
             if native_relay:
@@ -910,6 +977,7 @@ def start(bundle, manifest, seconds, main_user, guest_user, device_view=False, n
         env.update(compositor_test_environment(root,transaction))
         # With Main alone on the screen Guest is not logged in; its side still starts, asleep, so that its session file exists.
         if layout=='single':env['DOSPLEX_GUEST_PRELOGIN']='1'
+        env.update(quad_environment(quad_users))
         if native_relay:env['DOSPLEX_NATIVE_CAPTURE_SOCKET']=str(runtime/'native-capture.sock')
         # The shared game store (ADR-023), off unless asked for: the supervisors mount and list each account's library.
         if transaction.get('game_store'):env['DOSPLEX_GAME_STORE']=transaction['game_store']
@@ -921,7 +989,7 @@ def start(bundle, manifest, seconds, main_user, guest_user, device_view=False, n
         if guest_user and (root/'bundle/libexec/native-pads.py').exists():
             spec=importlib.util.spec_from_file_location('native_pads',root/'bundle/libexec/native-pads.py')
             pads=importlib.util.module_from_spec(spec);spec.loader.exec_module(pads)
-            pads.install_policy(root,guest_user)
+            pads.install_policy(root,guest_user,extra_users=quad_users)
         run(['systemd-run','--quiet','--collect','--service-type=exec','--expand-environment=no',
              '--unit='+transaction['unit'],'--property=RuntimeMaxSec='+('infinity' if keep_session else str(seconds)),
              '--property=KillMode=control-group','--property=TimeoutStopSec=15s',*hook,
@@ -950,6 +1018,54 @@ def start(bundle, manifest, seconds, main_user, guest_user, device_view=False, n
     return dict(transaction,root=str(root))
 
 
+def library_leave(main_user,store,store_tool):
+    """Give every shared game back: close the Steam of the main user, mark the store as leaving (only once Steam is
+    closed, so a refusal leaves the library on), run the store's slot, and let Gaming mode's Steam start again. Returns {slot, steam, error}; slot is None when it did not run.
+    Steam comes back whatever the slot did. In Desktop mode the Steam that was closed is not started again."""
+    result={'slot':None,'steam':'not-running','error':None}
+    masked=False
+    try:
+        uid=pwd.getpwnam(main_user).pw_uid
+        if run(as_user(main_user,'systemctl','--user','is-active','steam-launcher.service'),check=False).returncode==0:
+            if not idle_steam(main_user):
+                result['error']='A game or another program is open in Steam. Close it and run this again.';return result
+            masked=True
+            run(as_user(main_user,'systemctl','--user','mask','--runtime','steam-launcher.service'))
+            try:
+                run(as_user(main_user,'systemctl','--user','stop','steam-launcher.service'),timeout=STEAM_STOP_SECONDS)
+            except subprocess.TimeoutExpired:
+                result['error']='Steam did not stop within '+str(STEAM_STOP_SECONDS)+' seconds. Wait until Steam shows its home screen, then try again';return result
+            if run(['pgrep','-u',str(uid),'-x','steam'],check=False).returncode==0:
+                result['error']='main Steam process remains after service stop';return result
+        elif run(['pgrep','-u',str(uid),'-x','steam'],check=False).returncode==0:
+            try:run(as_user(main_user,'steam','-shutdown'),check=False,timeout=30)
+            except (subprocess.TimeoutExpired,OSError):pass
+            for _ in range(LIBRARY_LEAVE_DESKTOP_SECONDS):
+                if run(['pgrep','-u',str(uid),'-x','steam'],check=False).returncode:break
+                time.sleep(1)
+            else:
+                result['error']='Steam is still open. Close it (Steam menu, Exit) and run this again.';return result
+            result['steam']='closed'
+        spec=importlib.util.spec_from_file_location('game_store',store_tool)
+        module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
+        try:
+            layout=module.Layout(str(store))
+            if module.read_config(layout) is not None:module.turn_off(layout)
+            result['slot']=module.slot(layout)
+        except Exception as error:result['error']='the shared game library could not give the games back: '+str(error)
+        return result
+    except Exception as error:
+        result['error']=str(error);return result
+    finally:
+        if masked:
+            try:
+                run(as_user(main_user,'systemctl','--user','unmask','--runtime','steam-launcher.service'))
+                run(as_user(main_user,'systemctl','--user','start','steam-launcher.service'))
+                result['steam']='restarted'
+            except Exception as error:
+                result['error']=(result['error']+'; ' if result['error'] else '')+'Steam could not be started again: '+str(error)
+
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     sub=parser.add_subparsers(dest='command',required=True)
@@ -963,9 +1079,12 @@ def main():
     begin.add_argument('--native-deck-relay',action='store_true',help='private native HID capture candidate; requires native Deck experiment')
     begin.add_argument('--device-view-experiment',action='store_true',help='private GPU-only device view; no controller support yet')
     begin.add_argument('--layout',choices=LAYOUTS,default='vertical',help='how the compositor starts: single is Main on the full screen')
+    begin.add_argument('--quad-users',help='QuadPlex (experimental): the two extra accounts, NAME3,NAME4; the compositor then starts with --quadplex')
     begin.add_argument('--game-store',type=Path,help='turn on the shared game store at this root-owned place (ADR-023); the installer passes its library folder')
     for command in ('recover','watch','ended'):
         end=sub.add_parser(command);end.add_argument('--root',type=Path,required=True)
+    leave=sub.add_parser('library-leave',help='give every shared game back: close Steam, run the store slot, start Steam again')
+    leave.add_argument('--main-user',required=True);leave.add_argument('--store',type=Path,required=True);leave.add_argument('--store-tool',type=Path,required=True)
     args=parser.parse_args()
     if os.geteuid()!=0:parser.error('explicit root execution required')
     try:value=_dispatch(args)
@@ -975,10 +1094,13 @@ def main():
         print('A command did not answer in time ('+os.path.basename(str(program))+'). Wait a minute and try again.',file=sys.stderr)
         sys.exit(1)
     print(json.dumps(value))
+    if args.command=='library-leave' and value.get('slot') is None:
+        print(value.get('error') or 'the shared game library did not run',file=sys.stderr);sys.exit(1)
 
 
 def _dispatch(args):
-    return (start(args.bundle,args.manifest,args.seconds,args.main_user,args.guest_user,args.device_view_experiment,args.native_deck_experiment,args.native_deck_relay,args.native_test_controls,args.keep_session,args.game_store,args.layout,args.test_hooks)
+    if args.command=='library-leave':return library_leave(args.main_user,args.store,args.store_tool)
+    return (start(args.bundle,args.manifest,args.seconds,args.main_user,args.guest_user,args.device_view_experiment,args.native_deck_experiment,args.native_deck_relay,args.native_test_controls,args.keep_session,args.game_store,args.layout,args.test_hooks,args.quad_users.split(',') if args.quad_users else None)
             if args.command=='start' else (watch(args.root) if args.command=='watch' else
                   (ended(args.root) if args.command=='ended' else recover(args.root))))
 

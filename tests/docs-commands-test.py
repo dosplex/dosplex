@@ -236,7 +236,7 @@ def check_control(rest):
         if not w.startswith('--'):
             continue
         name = w.split('=', 1)[0]
-        if name not in ('--json', '--timeout'):
+        if name not in ('--json', '--timeout') + (('--to-desktop',) if action == 'stop' else ()):
             return 'unknown option: control %s %s' % (action, name)
     return None
 

@@ -5,17 +5,19 @@
 
 Run it as root (sudo) on the device, from Desktop mode or over ssh:
 
-    dosplex install BUNDLE --manifest SHA256 [--allow-untested] [--main-hid P] [--guest-hid P] [--output-mode W H HZ]
+    dosplex install BUNDLE --manifest SHA256 [--allow-untested] [--main-hid P] [--guest-hid P] [--output-mode W H HZ] [--no-library]
     dosplex install --release ARCHIVE [--signature FILE] [...]      a signed release instead of a bundle
     dosplex update [--channel URL] [--check] [--allow-untested]     the newest signed release for this device
     dosplex rollback                                                 back to the release before this one
-    dosplex start [--layout single|vertical|horizontal] [--boot]     controllers are optional at start
+    dosplex start [--layout single|vertical|horizontal] [--boot] [--quadplex]   controllers are optional at start
+                                                                     (--quadplex: four players, experimental)
     dosplex stop | status | repair | version | preflight
     dosplex autostart on|off|status                                  start DosPlex at every boot (experimental; off after an install)
     dosplex entry on|off|status                                      the "DosPlex" entry for Steam's library (on after an install)
     dosplex control ACTION [ARGUMENT...]                             the versioned JSON interface for user interfaces
-    dosplex library on|off|slot|release|arrive|eject|share|status    the shared game library (experimental)
-    dosplex uninstall [--remove-guest]
+    dosplex library on|off|slot|release|arrive|eject|share|status    the shared game library
+    dosplex players [set main=NAME guest=NAME player3=NAME player4=NAME]   the four accounts, from /etc/dosplex/players.conf
+    dosplex uninstall [--remove-guest | --remove-extra-accounts] [--give-games-back]
 
 What it does, and the rules it keeps (ADR-005, ADR-001):
 
@@ -69,6 +71,7 @@ import stat
 import subprocess
 import sys
 import tarfile
+import threading
 import time
 import types
 import urllib.error
@@ -98,6 +101,10 @@ BOOT_IDLE_SECONDS = 300          # a start at boot waits longer: Steam may updat
 BOOT_DISPLAY_SECONDS = 120       # ... and for a TV that is still waking up, so a start at boot looks for it this long
 BOOT_DISPLAY_POLL_SECONDS = 2    # ... every few seconds
 LAYOUTS = ('single', 'vertical', 'horizontal')
+# QuadPlex (experimental): two more accounts, one per bottom quadrant. Their names are kept in the state file.
+QUAD_DEFAULT_USERS = ('guest2', 'guest3')
+QUAD_SIDES = ('side3', 'side4')
+UNIX_NAME_RE = re.compile(r'[a-z_][a-z0-9_-]{0,31}')
 SAMPLE_SECONDS = 3.0
 
 MAX_FILE = 64 * 1024 * 1024
@@ -163,6 +170,7 @@ REQUIRED_RELEASE_FILES = (
     'libexec/native-controller-relay.py',
     'libexec/native-slot-guard.py',
     'libexec/native-output-watch.py',
+    'libexec/native-receiver-watch.py',
     'libexec/native-capture-router.py',
     'tools/root-session-trial.py',
     'tools/session-bundle-integrity.py',
@@ -357,10 +365,14 @@ FORBIDDEN_COMMANDS = {
 # file that is not dosplex's, and is skipped when ~/Desktop is not a folder. A folder the entry needed is marked
 # with an empty file, and goes again with the entry when nothing else is in it.
 USER_ENTRY_SCRIPT = '''
-import os,sys,json,tempfile
+import os,sys,json,tempfile,re
 from pathlib import Path
-home=Path(sys.argv[1]);action=sys.argv[2];texts=[t.encode() for t in json.loads(sys.stdin.buffer.read())];data=texts[0]
-def put(folder,name,mode):
+home=Path(sys.argv[1]);action=sys.argv[2];given=json.loads(sys.stdin.buffer.read())
+texts=[t.encode() for t in given['entry']];data=texts[0]
+setup=[t.encode() for t in given.get('setup') or []]
+def norm(b):return re.sub(rb'(?m)^Icon=.*$',b'Icon=',b)
+rours=[norm(t.encode()) for t in given.get('return_ours') or []];rdata=(given.get('return') or '').encode()
+def put(folder,name,mode,data):
  fd,tmp=tempfile.mkstemp(prefix='.dosplex-entry-',dir=folder)
  try:
   with os.fdopen(fd,'wb') as f:
@@ -372,13 +384,15 @@ desk=home/'Desktop';launcher=desk/'DosPlex.desktop'
 if desk.is_dir() and not desk.is_symlink() and not launcher.is_symlink():
  mine=launcher.is_file() and launcher.read_bytes() in texts
  if action=='remove' and mine:launcher.unlink()
- if action!='remove' and (mine or not launcher.exists()):put(desk,launcher.name,0o755)
-folder=home/'.local/share/applications';entry=folder/'dosplex.desktop'
+ if action!='remove' and (mine or not launcher.exists()):put(desk,launcher.name,0o755,data)
+folder=home/'.local/share/applications';entry=folder/'dosplex.desktop';menu=folder/'org.dosplex.Setup.desktop';rmenu=folder/'org.dosplex.ReturnToGamingMode.desktop'
 for part in (home/'.local',home/'.local/share',folder,entry):
  if part.is_symlink():raise RuntimeError('%s is a link; leaving it alone'%part)
 made=folder/'.made-by-dosplex'
 if action=='remove':
  if entry.is_file() and entry.read_bytes() in texts:entry.unlink()
+ if menu.is_file() and not menu.is_symlink() and menu.read_bytes() in setup:menu.unlink()
+ if rmenu.is_file() and not rmenu.is_symlink() and norm(rmenu.read_bytes()) in rours:rmenu.unlink()
  if made.is_file() and not made.is_symlink():
   made.unlink()
   try:folder.rmdir()
@@ -386,7 +400,25 @@ if action=='remove':
  sys.exit(0)
 if not folder.exists():
  folder.mkdir(parents=True);made.write_bytes(b'')
-put(folder,entry.name,0o644)
+put(folder,entry.name,0o644,data)
+if setup and not menu.is_symlink() and (not menu.exists() or (menu.is_file() and menu.read_bytes() in setup)):put(folder,menu.name,0o644,setup[0])
+if rours and not rmenu.is_symlink():
+ mine=rmenu.is_file() and norm(rmenu.read_bytes()) in rours
+ if rdata and (mine or not rmenu.exists()):put(folder,rmenu.name,0o644,rdata)
+ elif not rdata and mine:rmenu.unlink()
+'''
+
+# Run as the main user, never as root: puts right the current activity of KDE's activity manager in that user's home,
+# which the desktop inside DosPlex of an older release overwrote. The logic is the helper of the desktop's own
+# (repair_activity of dosplex-desktop-environment.py), loaded from the installed release; it never raises, and it
+# prints "changed" when it changed the file.
+USER_ACTIVITY_SCRIPT = '''
+import sys,importlib.util
+try:
+ spec=importlib.util.spec_from_file_location('dosplex_desktop_environment',sys.argv[1])
+ module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
+ if module.repair_activity(sys.argv[2]):print('changed')
+except Exception:pass
 '''
 
 
@@ -460,28 +492,29 @@ def check_command(env, argv, *, as_user=False):
             if args[:2] != ['--root', str(env.sysroot)]:
                 raise PolicyError('useradd must name the sysroot')
             args = args[2:]
-        if args != ['--create-home', '--user-group', '--shell', GUEST_SHELL, GUEST_USER]:
+        if not any(args == ['--create-home', '--user-group', '--shell', GUEST_SHELL, name]
+                   for name in sorted(configured_names(env) | env.quad_accounts)):
             raise PolicyError('useradd may only create the plain Guest account (home 0700, no extra groups)')
     elif exe == 'userdel':
         if not env.real:
             if args[:2] != ['--root', str(env.sysroot)]:
                 raise PolicyError('userdel must name the sysroot')
             args = args[2:]
-        if args != [GUEST_USER]:
+        if len(args) != 1 or args[0] not in configured_names(env) | env.quad_accounts:
             raise PolicyError('userdel may only remove the Guest account, and never with --remove/--force')
     elif exe == 'gpasswd':
         if not env.real:
             if args[:2] != ['--root', str(env.sysroot)]:
                 raise PolicyError('gpasswd must name the sysroot')
             args = args[2:]
-        if len(args) != 3 or args[0] not in ('-d', '-a') or args[1] != GUEST_USER or args[2] not in STRIP_GROUPS:
+        if len(args) != 3 or args[0] not in ('-d', '-a') or args[1] not in configured_names(env) | env.quad_accounts or args[2] not in STRIP_GROUPS:
             raise PolicyError('gpasswd may only take Guest out of audio, input, seat, video or render, '
                               'or put one of those back')
         if args[0] == '-a' and not env.restoring_groups:
             raise PolicyError('refusing to add Guest to a group (ADR-006); only a membership that dosplex '
                               'removed, recorded in the journal, is put back')
     elif exe == 'id':
-        if args != ['-nG', GUEST_USER]:
+        if len(args) != 2 or args[0] != '-nG' or args[1] not in configured_names(env) | env.quad_accounts:
             raise PolicyError('id is only asked for the groups of Guest')
     elif exe == 'gamescope':
         if args != ['--version']:
@@ -526,7 +559,7 @@ def _check_user_command(env, argv):
 
 def _check_python(env, argv):
     args = argv[1:]
-    if args[:1] == ['-c'] and len(args) >= 2 and args[1] in (USER_WRITE_SCRIPT, USER_ENTRY_SCRIPT):
+    if args[:1] == ['-c'] and len(args) >= 2 and args[1] in (USER_WRITE_SCRIPT, USER_ENTRY_SCRIPT, USER_ACTIVITY_SCRIPT):
         return
     script = args[0] if args else ''
     allowed = {str(own_path())} if own_path() else set()
@@ -549,6 +582,20 @@ def _check_python(env, argv):
     if (trial.name == 'root-session-trial.py' and TRIAL_RE.fullmatch(trial.parent.name)
             and trial.parent.parent == env.path('/run') and args[1:2] == ['recover']):
         return
+    # The helper of the installed release, asked for one thing: give every shared game back (uninstall).
+    if (trial.name == 'root-session-trial.py' and trial.parent.name == 'tools' and trial.parent.parent.parent == env.opt / 'releases'
+            and VERSION_RE.fullmatch(trial.parent.parent.name) and args[1:2] == ['library-leave']):
+        state = read_state(env)
+        release = trial.parent.parent
+        try:
+            info = os.lstat(trial)
+        except OSError:
+            info = None
+        if (info is not None and state is not None and state.get('release') == 'releases/' + release.name
+                and not stat.S_ISLNK(info.st_mode) and info.st_uid == env.trusted_uid and not info.st_mode & 0o022
+                and len(args) == 8 and args[2::2] == ['--main-user', '--store', '--store-tool']
+                and args[7] == str(release / GAME_STORE_TOOL)):
+            return
     # The running session's own helper, asked for one thing: close both sides' Steam before the session goes.
     if (trial.name == 'dosplex-power-action' and trial.parent.name == 'libexec' and trial.parent.parent.name == 'bundle'
             and TRIAL_RE.fullmatch(trial.parent.parent.parent.name)
@@ -594,6 +641,7 @@ class Env:
         self.legacy = False             # True in the view of an install under the old name (legacy_env)
         self.extra_writable = []
         self.restoring_groups = False
+        self.quad_accounts = set()      # extra QuadPlex accounts useradd and userdel may name (see allow_quad_account)
         self.python = DEVICE_PYTHON if self.real else sys.executable
 
     # --- paths ---------------------------------------------------------------------------------
@@ -1937,10 +1985,42 @@ def _gate(report, name, label, observed, tested, matches):
         report.add(name, 'untested', '%s %s is not in the tested set' % (label, observed))
 
 
-def preflight(env, manifest=None, *, op, user=MAIN_USER, hids=None, sample_seconds=SAMPLE_SECONDS, need_bytes=0):
+def home_problem(env, account):
+    """Why this account's home folder cannot be a player's, as a sentence with the way out, or None. A start refuses
+    the same things (side_users in the session program), but only after the switch to Gaming mode.
+
+    The folder's own mode is the lock: SteamOS makes files with umask 022, so what is inside (Steam's sign-in files
+    too) is readable by anyone who can enter the folder."""
+    home = env.path(account.home)
+    try:
+        info = os.lstat(home)
+    except OSError:
+        return 'the home folder %s of %s cannot be read' % (account.home, account.name)
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        return ('%s is a link, not a folder. The home folder of %s has to be a real folder, so DosPlex cannot start '
+                'on this setup' % (account.home, account.name))
+    if not env.owned_by(info, account.uid):
+        return ('the home folder %s is not owned by %s. Put that right with: sudo chown %s %s'
+                % (account.home, account.name, account.name, account.home))
+    if info.st_mode & 0o077:
+        return ('the home folder %s is open to other accounts (mode %03o). DosPlex keeps the players apart by their '
+                'home folders, so each has to be private. Close it with: sudo chmod 700 %s'
+                % (account.home, stat.S_IMODE(info.st_mode), account.home))
+    return None
+
+
+def other_players(state):
+    """The accounts of the players beside Main that the state records: Guest."""
+    guest = (state or {}).get('guest') or {}
+    return [guest['user']] if guest.get('user') else []
+
+
+def preflight(env, manifest=None, *, op, user=MAIN_USER, hids=None, sample_seconds=SAMPLE_SECONDS, need_bytes=0,
+              others=()):
     """Check the device. op is 'install', 'start', 'update' or 'check'. A manifest brings the tested set.
 
     An update only stages files, so it needs neither a display nor controllers (a restart checks both itself).
+    others names the other players' accounts; a start checks their home folders like Main's.
     """
     report = Report()
     tested = manifest.tested if manifest is not None else None
@@ -1975,11 +2055,21 @@ def preflight(env, manifest=None, *, op, user=MAIN_USER, hids=None, sample_secon
     else:
         _gate(report, 'steam-client', 'Steam client', steam, tested, steam in (tested or {}).get('steam_client', []))
     if account is None:
-        report.add('main-user', 'fail', 'the main user "%s" does not exist' % user)
+        report.add('main-user', 'fail', 'the main account "%s" does not exist. Its name comes from %s (or is the default); '
+                   'DosPlex never creates it' % (user, PLAYERS_CONF))
     elif account.uid < MIN_UID or not env.path(account.home).is_dir():
         report.add('main-user', 'fail', '%s (uid %d) needs an ordinary uid and a home directory' % (user, account.uid))
+    elif home_problem(env, account):
+        report.add('main-user', 'fail', home_problem(env, account))
     else:
         report.add('main-user', 'ok', '%s, uid %d' % (user, account.uid))
+    if op == 'start':
+        # Guest's home is made private by every install; this is for one that was opened up afterwards.
+        for other in others:
+            entry = user_entry(env, other)
+            problem = home_problem(env, entry) if entry is not None else None
+            if problem:
+                report.add('player-home', 'fail', problem)
     wanted = list(OWN_TOOLS) + ([] if op == 'check' else list(TRIAL_TOOLS))
     missing = [t for t in wanted if env.which(t) is None]
     report.add('tools', 'fail' if missing else 'ok', ('missing: ' + ', '.join(missing)) if missing else 'all present')
@@ -2017,13 +2107,22 @@ def preflight(env, manifest=None, *, op, user=MAIN_USER, hids=None, sample_secon
     return report
 
 
+def first_controller_rule(deck):
+    """What happens to the first controller that wakes; the start note and preflight say it the same way."""
+    if deck:
+        return ("The first other controller that wakes is the second player's while they have none; "
+                "Devices in the menu changes it.")
+    return ("The first controller that wakes is Main's, the next is the second player's while they have none; "
+            "Devices in the menu changes it.")
+
+
 def _check_deck_controls(report, deck):
     if len(deck) != 3:
         report.add('controllers', 'fail', 'the Steam Deck controller shows %d HID interfaces (%s); expected three'
                    % (len(deck), ', '.join(deck)))
         return
-    report.add('controllers', 'ok', "the Steam Deck's own controls (%s) are Main's. The first other controller you "
-               "wake or pair is the second player's; Devices in the menu changes it" % ', '.join(deck))
+    report.add('controllers', 'ok', "the Steam Deck's own controls (%s) are Main's. %s"
+               % (', '.join(deck), first_controller_rule(True).rstrip('.')))
 
 
 def _check_controllers(env, report, hids, sample_seconds, deck=()):
@@ -2386,6 +2485,37 @@ class Journal:
                 known = step['result'] if step['result'].get('action') == 'kept' else None
         return known
 
+    def extra_history(self):
+        """{user: fact} of the extra QuadPlex accounts that DosPlex owns according to the journal.
+
+        A start makes an account (step quad-account:NAME); one that DosPlex created or adopted from itself stays known
+        after an uninstall that kept it, so a reinstall adopts it again and an uninstall may still remove it. A
+        removed one is forgotten. A removal that repair skipped changes nothing: the account is still known."""
+        owned = ('created', 'adopted-dosplex')
+        known = {}
+        for tx in self.transactions():
+            for name, step in tx.steps().items():
+                if not name.startswith('quad-account:'):
+                    continue
+                user = name.split(':', 1)[1]
+                if tx.op == 'start':
+                    if step['status'] == 'done':
+                        if step['result'].get('origin') in owned:
+                            known[user] = step['result']
+                        else:
+                            known.pop(user, None)
+                    elif step['status'] == 'undone':
+                        if step.get('undone', {}).get('kept'):
+                            known[user] = step['result'] or step['data']
+                        elif step['data'].get('action') != 'adopt':
+                            known.pop(user, None)       # made by that start and taken away again
+                elif tx.op == 'uninstall' and step['status'] == 'done':
+                    if step['result'].get('action') == 'kept':
+                        known[user] = step['result']
+                    else:
+                        known.pop(user, None)
+        return known
+
 
 # --- the state file --------------------------------------------------------------------------------
 
@@ -2450,6 +2580,13 @@ def state_problem(env, state):
     for key in ('guest', 'controllers'):
         if state.get(key) is not None and not isinstance(state[key], dict):
             return key
+    quad = state.get('quadplex')
+    if quad is not None and (not isinstance(quad, dict) or not isinstance(quad.get('users'), list)
+                             or len(quad['users']) != 2
+                             or not all(isinstance(u, str) and UNIX_NAME_RE.fullmatch(u) for u in quad['users'])
+                             or not isinstance(quad.get('accounts', []), list)
+                             or not all(isinstance(a, dict) for a in quad.get('accounts', []))):
+        return 'quadplex'
     store = state.get('game_store')
     if store is not None and (not isinstance(store, str) or not os.path.isabs(store) or '\0' in store
                               or '..' in store.split('/')):
@@ -2757,22 +2894,23 @@ def legacy_created_guest(env, account):
     return False
 
 
-def plan_guest(env, journal, state, main, strip=False):
+def plan_guest(env, journal, state, main, strip=False, name=GUEST_USER, known=None):
     """Decide before anything changes: create Guest, adopt the existing one, or refuse.
 
     With strip, an existing Guest's memberships of audio, input, seat, video and render are to be removed
     (and recorded) as part of adopting it; any other group that voids the isolation still refuses.
     """
-    entry = user_entry(env, GUEST_USER)
-    home = env.path('/home') / GUEST_USER
+    entry = user_entry(env, name)
+    home = env.path('/home') / name
     if entry is None:
         if lexists(home):
-            raise RefusedError('/home/guest exists but there is no guest account. DosPlex will not take over a '
-                               'directory it did not create: inspect it and move it away first. Nothing was changed.')
-        if GUEST_USER in read_groups(env):
-            raise RefusedError('a group named guest exists without a guest account; resolve that first. '
-                               'Nothing was changed.')
-        return {'action': 'create', 'user': GUEST_USER, 'home': '/home/guest', 'exists_before': False,
+            raise RefusedError('/home/%s exists but there is no %s account. DosPlex will not take over a '
+                               'directory it did not create: inspect it and move it away first. Nothing was changed.'
+                               % (name, name))
+        if name in read_groups(env):
+            raise RefusedError('a group named %s exists without a %s account; resolve that first. '
+                               'Nothing was changed.' % (name, name))
+        return {'action': 'create', 'user': name, 'home': '/home/' + name, 'exists_before': False,
                 'strip_groups': []}
     problems = []
     if entry.uid < MIN_UID:
@@ -2802,18 +2940,26 @@ def plan_guest(env, journal, state, main, strip=False):
                      'puts them back' % ', '.join(removable))
         problems.append(text)
     if problems:
-        raise RefusedError('the existing guest account cannot be adopted: %s. Nothing was changed.'
-                           % '; '.join(problems))
-    return {'action': 'adopt', 'user': GUEST_USER, 'uid': entry.uid, 'gid': entry.gid, 'home': entry.home,
-            'origin': adoption_origin(env, journal, state, entry), 'home_mode_before': mode, 'exists_before': True,
+        raise RefusedError('the existing %s account cannot be adopted: %s. Nothing was changed.'
+                           % (name, '; '.join(problems)))
+    return {'action': 'adopt', 'user': name, 'uid': entry.uid, 'gid': entry.gid, 'home': entry.home,
+            'origin': adoption_origin(env, journal, state, entry, known), 'home_mode_before': mode, 'exists_before': True,
             'strip_groups': removable if strip else []}
 
 
-def adoption_origin(env, journal, state, entry):
-    known = (state or {}).get('guest')
+def adoption_origin(env, journal, state, entry, known=None):
+    """How an existing account came to be: from the state's record of it. Guest (known is None) also has the
+    journal history and the older installers' records; an extra QuadPlex account has only the state's record."""
+    extra = known is not None
+    known = known if extra else (state or {}).get('guest')
     if known and known.get('uid') == entry.uid and known.get('home') == entry.home and \
             known.get('origin') in ('created', 'adopted-dosplex', 'adopted-foreign'):
         return known['origin']
+    if extra:
+        owned = (journal.extra_history() if journal is not None else {}).get(entry.name)
+        if owned and (owned.get('uid'), owned.get('gid'), owned.get('home')) == (entry.uid, entry.gid, entry.home):
+            return 'adopted-dosplex'
+        return 'adopted-foreign'
     owned = journal.history() if journal is not None else None
     if owned and (owned.get('uid'), owned.get('gid'), owned.get('home')) == (entry.uid, entry.gid, entry.home):
         return 'adopted-dosplex'
@@ -2823,75 +2969,76 @@ def adoption_origin(env, journal, state, entry):
 
 
 def apply_guest(env, tx, data):
+    name = data.get('user') or GUEST_USER
     if data['action'] == 'create':
-        entry = user_entry(env, GUEST_USER)
+        entry = user_entry(env, name)
         if entry is None:
             command = ['useradd'] + ([] if env.real else ['--root', str(env.sysroot)]) + [
-                '--create-home', '--user-group', '--shell', GUEST_SHELL, GUEST_USER]
+                '--create-home', '--user-group', '--shell', GUEST_SHELL, name]
             env.run(command, timeout=120)
             env.fault('install:inner:guest-created')
-            entry = user_entry(env, GUEST_USER)
+            entry = user_entry(env, name)
         if entry is None or entry.uid < MIN_UID:
-            raise DosplexError('useradd did not leave a usable guest account')
+            raise DosplexError('useradd did not leave a usable %s account' % name)
         origin, before = 'created', None
     else:
-        entry = user_entry(env, GUEST_USER)
+        entry = user_entry(env, name)
         if entry is None or entry.uid != data['uid']:
-            raise DosplexError('the guest account changed while it was being adopted')
+            raise DosplexError('the %s account changed while it was being adopted' % name)
         origin, before = data['origin'], data['home_mode_before']
     if sensitive_memberships(env, entry):
-        raise DosplexError('the guest account is in a group that would void the isolation')
+        raise DosplexError('the %s account is in a group that would void the isolation' % name)
     home = env.path(entry.home)
     env.allow_write(home)
     info = os.lstat(home)
     if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode) or not env.owned_by(info, entry.uid):
-        raise DosplexError('%s is not a directory that guest owns' % home)
+        raise DosplexError('%s is not a directory that %s owns' % (home, name))
     os.chmod(home, 0o700)
     if stat.S_IMODE(os.lstat(home).st_mode) != 0o700:
         raise DosplexError('could not set %s to 0700' % home)
-    return {'action': data['action'], 'origin': origin, 'user': GUEST_USER, 'uid': entry.uid, 'gid': entry.gid,
+    return {'action': data['action'], 'origin': origin, 'user': name, 'uid': entry.uid, 'gid': entry.gid,
             'home': entry.home, 'home_mode_before': before}
 
 
-def group_command(env, flag, group):
-    return ['gpasswd'] + ([] if env.real else ['--root', str(env.sysroot)]) + [flag, GUEST_USER, group]
+def group_command(env, flag, group, user=GUEST_USER):
+    return ['gpasswd'] + ([] if env.real else ['--root', str(env.sysroot)]) + [flag, user, group]
 
 
-def reported_groups(env):
+def reported_groups(env, user=GUEST_USER):
     """What `id -nG guest` says: the system's own view of Guest's groups, or None when it cannot say."""
     if not env.which('id'):
         return None
-    proc = env.run(['id', '-nG', GUEST_USER], check=False, timeout=15)
+    proc = env.run(['id', '-nG', user], check=False, timeout=15)
     return proc.stdout.split() if proc.returncode == 0 else None
 
 
 def apply_guest_group(env, tx, data):
     """Take Guest out of one group. A membership that is already gone stays gone (repair runs this again)."""
-    group = data['group']
-    entry = user_entry(env, GUEST_USER)
+    group, user = data['group'], data.get('user') or GUEST_USER
+    entry = user_entry(env, user)
     if group not in STRIP_GROUPS or entry is None or entry.uid != data['uid']:
         raise DosplexError('the guest account is not the one whose %s membership was to be removed' % group)
-    if GUEST_USER in read_groups(env).get(group, (None, []))[1]:
-        env.run(group_command(env, '-d', group), timeout=30)
+    if user in read_groups(env).get(group, (None, []))[1]:
+        env.run(group_command(env, '-d', group, user), timeout=30)
         env.fault('install:inner:group-removed')
-    if GUEST_USER in read_groups(env).get(group, (None, []))[1] or group in (reported_groups(env) or []):
-        raise DosplexError('guest is still in the %s group after gpasswd -d' % group)
+    if user in read_groups(env).get(group, (None, []))[1] or group in (reported_groups(env, user) or []):
+        raise DosplexError('%s is still in the %s group after gpasswd -d' % (user, group))
     return {'group': group, 'removed': True}
 
 
 def restore_guest_group(env, data, op):
     """Put Guest back into a group that dosplex took it out of. Nothing else is ever added."""
-    group = data['group']
-    entry = user_entry(env, GUEST_USER)
+    group, user = data['group'], data.get('user') or GUEST_USER
+    entry = user_entry(env, user)
     if group not in STRIP_GROUPS or entry is None or entry.uid != data['uid']:
         return {'group': group, 'restored': False, 'why': 'the guest account is not the one it was removed from'}
     groups = read_groups(env)
     if group not in groups:
         return {'group': group, 'restored': False, 'why': 'the group no longer exists'}
-    if GUEST_USER in groups[group][1]:
+    if user in groups[group][1]:
         return {'group': group, 'restored': True}
     with env.group_restore():
-        env.run(group_command(env, '-a', group), timeout=30)
+        env.run(group_command(env, '-a', group, user), timeout=30)
     env.fault('%s:inner:group-restored' % op)
     return {'group': group, 'restored': True}
 
@@ -2916,7 +3063,7 @@ def guest_home_is_pristine(env, home):
 def undo_guest(env, tx, data, result):
     """Roll back an interrupted install's Guest step. A Guest that was just created and is still empty
     goes away; anything else is kept, and an adopted Guest gets its home mode back."""
-    entry = user_entry(env, GUEST_USER)
+    entry = user_entry(env, data.get('user') or GUEST_USER)
     if data['action'] == 'adopt':
         before = data.get('home_mode_before')
         if entry is not None and before is not None and entry.uid == data['uid']:
@@ -2946,15 +3093,15 @@ class GuestRunning(DosplexError):
     """Guest cannot be removed yet: its processes or its login are still there."""
 
 
-def guest_login_property(env, name):
+def guest_login_property(env, name, user=GUEST_USER):
     """What logind says about Guest (read-only), or '' when it cannot say."""
     if not env.which('loginctl'):
         return ''
-    proc = env.run(['loginctl', 'show-user', GUEST_USER, '--property=' + name, '--value'], check=False, timeout=15)
+    proc = env.run(['loginctl', 'show-user', user, '--property=' + name, '--value'], check=False, timeout=15)
     return proc.stdout.strip() if proc.returncode == 0 else ''
 
 
-def wait_for_guest_to_leave(env, uid, sleep=time.sleep, clock=time.monotonic):
+def wait_for_guest_to_leave(env, uid, sleep=time.sleep, clock=time.monotonic, user=GUEST_USER):
     """Wait until Guest has no process and logind has no login for it; GuestRunning (with the true reason) if not."""
     seconds = GUEST_EXIT_SECONDS
     if not env.real and os.environ.get('DOSPLEX_TEST_GUEST_SECONDS'):
@@ -2962,13 +3109,13 @@ def wait_for_guest_to_leave(env, uid, sleep=time.sleep, clock=time.monotonic):
     deadline = clock() + seconds
     while True:
         running = processes(env, uid)
-        login = guest_login_property(env, 'State')
+        login = guest_login_property(env, 'State', user)
         if not running and login not in GUEST_LOGIN_STATES:
             return
         if clock() >= deadline:
             break
         sleep(GUEST_EXIT_POLL_SECONDS)
-    if guest_login_property(env, 'Linger') == 'yes':
+    if guest_login_property(env, 'Linger', user) == 'yes':
         raise GuestRunning(GUEST_LINGER_MESSAGE)
     if running:
         names = sorted({comm for _, comm, _ in running})[:5]
@@ -2979,11 +3126,11 @@ def wait_for_guest_to_leave(env, uid, sleep=time.sleep, clock=time.monotonic):
 def remove_guest_account(env, entry):
     """userdel (never --remove) and then Guest's home with every safety check."""
     if processes(env, entry.uid):
-        raise DosplexError('guest still has running processes; stop DosPlex first')
-    login = guest_login_property(env, 'State')
+        raise DosplexError('%s still has running processes; stop DosPlex first' % entry.name)
+    login = guest_login_property(env, 'State', entry.name)
     if login in GUEST_LOGIN_STATES:
-        raise DosplexError('guest still has a login session (%s); stop DosPlex first' % login)
-    env.run(['userdel'] + ([] if env.real else ['--root', str(env.sysroot)]) + [GUEST_USER], timeout=60)
+        raise DosplexError('%s still has a login session (%s); stop DosPlex first' % (entry.name, login))
+    env.run(['userdel'] + ([] if env.real else ['--root', str(env.sysroot)]) + [entry.name], timeout=60)
     env.fault('uninstall:inner:guest-account-removed')
     remove_guest_home(env, entry.home, entry.uid)
 
@@ -3008,6 +3155,146 @@ def remove_guest_home(env, home, uid):
     shutil.rmtree(path)
     fsync_dir(path.parent)
     return True
+
+
+# --- QuadPlex accounts: two more Guest-like accounts, named on the command line and kept in the state ----------
+
+class ConfigError(DosplexError):
+    """players.conf is wrong; the message names the file and the line."""
+
+
+PLAYERS_CONF = '/etc/dosplex/players.conf'
+PLAYER_KEYS = ('main', 'guest', 'player3', 'player4')
+DEFAULT_PLAYERS = {'main': MAIN_USER, 'guest': GUEST_USER, 'player3': QUAD_DEFAULT_USERS[0],
+                   'player4': QUAD_DEFAULT_USERS[1]}
+
+
+def parse_players_conf(text, path=PLAYERS_CONF):
+    """The accounts a players.conf names: {key: name} for the keys that are in it (`key = value`, `#` comments).
+    The one parser. An unknown key, a bad or repeated name, or a repeated key is a ConfigError naming file and line."""
+    found, lines = {}, {}
+    for number, raw in enumerate(text.splitlines(), 1):
+        line = raw.split('#', 1)[0].strip()
+        if not line:
+            continue
+        key, equals, value = (part.strip() for part in line.partition('='))
+        if not equals:
+            raise ConfigError('%s:%d: expected "key = account name", found %r' % (path, number, line))
+        if key not in PLAYER_KEYS:
+            raise ConfigError('%s:%d: unknown key %r (the keys are %s)' % (path, number, key, ', '.join(PLAYER_KEYS)))
+        if key in found:
+            raise ConfigError('%s:%d: %s is set twice (first on line %d)' % (path, number, key, lines[key]))
+        if not UNIX_NAME_RE.fullmatch(value):
+            raise ConfigError('%s:%d: %r is not a plain Unix account name (lowercase letters, digits, _ and -, '
+                              'at most 32, not starting with a digit)' % (path, number, value))
+        for other, name in found.items():
+            if name == value:
+                raise ConfigError('%s:%d: %s is already the account of %s (line %d)' % (path, number, value, other,
+                                                                                         lines[other]))
+        found[key], lines[key] = value, number
+    return found
+
+
+def read_players_conf(env):
+    """(the keys the file sets, whether the file exists). A missing file sets nothing."""
+    path = env.path(PLAYERS_CONF)
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return {}, False
+    if not stat.S_ISREG(info.st_mode) or info.st_size > 65536:
+        raise ConfigError('%s is not a plain file of a reasonable size' % PLAYERS_CONF)
+    return parse_players_conf(path.read_text(encoding='utf-8', errors='replace'), PLAYERS_CONF), True
+
+
+def player_accounts(env, state=None):
+    """The four account names in seat order [Main, Guest, player3, player4]: players.conf, else the defaults. The one
+    place that decides them."""
+    configured, _ = read_players_conf(env)
+    names = [configured.get(key, DEFAULT_PLAYERS[key]) for key in PLAYER_KEYS]
+    if len(set(names)) != 4:
+        raise ConfigError('%s: the four accounts must be different (%s)' % (PLAYERS_CONF, ', '.join(names)))
+    return names
+
+
+def configured_names(env):
+    """The account names DosPlex may create or remove (everybody but Main), for the command policy; never raises."""
+    try:
+        return set(player_accounts(env)[1:])
+    except (DosplexError, OSError):
+        return set(DEFAULT_PLAYERS[key] for key in PLAYER_KEYS[1:])
+
+
+def resolve_main_user(env, args):
+    """Main's account for install and preflight: players.conf (or the default). The hidden --main-user keeps working for
+    tests and old scripts, but never against a different name in the file."""
+    configured, _ = read_players_conf(env)
+    names = player_accounts(env)
+    given = getattr(args, 'main_user', None)
+    if given and 'main' in configured and given != configured['main']:
+        raise RefusedError('--main-user %s disagrees with main = %s in %s. Use one of them.'
+                           % (given, configured['main'], PLAYERS_CONF))
+    args.main_user = given or names[0]
+    return args.main_user
+
+
+def check_players_match_install(env, state):
+    """Start and update never switch accounts silently: Main and Guest must be the ones the install recorded."""
+    names = player_accounts(env, state)
+    recorded = {'main': state.get('main_user'), 'guest': (state.get('guest') or {}).get('user')}
+    for number, key in enumerate(('main', 'guest')):
+        if recorded[key] and recorded[key] != names[number]:
+            raise RefusedError('%s is %s in %s (or by default), but this install was made for %s. DosPlex does not '
+                               'switch accounts by itself: run sudo dosplex uninstall, then install again, or set the '
+                               'old name back with: sudo dosplex players set %s=%s'
+                               % (key, names[number], PLAYERS_CONF, recorded[key], key, recorded[key]))
+    return names
+
+
+def quad_users_for(env, state):
+    """The two extra accounts a --quadplex start uses."""
+    return list(player_accounts(env, state)[2:])
+
+
+def quad_account_records(state):
+    return {a.get('user'): a for a in (state.get('quadplex') or {}).get('accounts') or [] if isinstance(a, dict)}
+
+
+def plan_quad_accounts(env, journal, state, users):
+    """One plan_guest result per extra account (create or adopt, or a refusal), before anything changes."""
+    main = user_entry(env, state['main_user'])
+    records = quad_account_records(state)
+    plans = []
+    for name in users:
+        if name in player_accounts(env, state)[:2]:
+            raise RefusedError('%s is already the Main or the Guest account. Nothing was changed.' % name)
+        plans.append(plan_guest(env, journal, state, main, name=name, known=records.get(name) or {}))
+    guest = user_entry(env, (state.get('guest') or {}).get('user') or player_accounts(env, state)[1])
+    for plan in plans:
+        if guest is not None and plan.get('uid') == guest.uid:
+            raise RefusedError('%s is the same account as Guest. Nothing was changed.' % plan['user'])
+    if len({p.get('uid') for p in plans if p.get('uid') is not None}) < len([p for p in plans if p.get('uid') is not None]):
+        raise RefusedError('the two extra accounts are the same account. Nothing was changed.')
+    return plans
+
+
+def allow_quad_account(env, name):
+    """Let useradd and userdel name this extra account. Only a plain name that is neither Guest's nor root's."""
+    if not isinstance(name, str) or not UNIX_NAME_RE.fullmatch(name) or name in (GUEST_USER, 'root'):   # Guest's own name never
+        raise DosplexError('%r cannot be an extra QuadPlex account' % (name,))
+    env.quad_accounts.add(name)
+
+
+def apply_quad_account(env, tx, data):
+    """Create or adopt one extra account (journaled; the same checks and 0700 home as Guest's)."""
+    allow_quad_account(env, data.get('user'))
+    return apply_guest(env, tx, data)
+
+
+def undo_quad_account(env, tx, data, result):
+    """Undo an extra account a start created and nothing used yet; an adopted one gets its home mode back."""
+    allow_quad_account(env, data.get('user'))
+    return undo_guest(env, tx, data, result)
 
 
 UPDATE_APPLY = {'release': apply_release, 'current': apply_current, 'cli': apply_cli_update,
@@ -3098,7 +3385,7 @@ def plan_install(env, journal, verified, args, report, program, release=None, in
         'cli_version': manifest.release['cli']['version'] if release is not None else CLI_VERSION,
         'signed': signed_fact(release[1], manifest) if release is not None else None,
         'guest': plan_guest(env, journal, known, user_entry(env, args.main_user),
-                            strip=bool(args.adopt_guest_strip_groups)),
+                            strip=bool(args.adopt_guest_strip_groups), name=player_accounts(env)[1]),
         'own_copy': own_copy,
         'had_cli': lexists(installed_cli), 'controllers': controllers,
         'output_mode': (list(args.output_mode) if args.output_mode and output_target(env)['kind'] != 'builtin'
@@ -3125,7 +3412,7 @@ def run_install(env, journal, verified, args, report, plan):
         {'step': 'release', 'data': {'version': version, 'manifest_sha256': manifest.sha256,
                                      'release_staging': stage['release_staging'], 'existed': plan['existed']}},
     ]
-    steps += [{'step': 'guest-group:' + group, 'data': {'user': GUEST_USER, 'uid': plan['guest']['uid'], 'group': group}}
+    steps += [{'step': 'guest-group:' + group, 'data': {'user': plan['guest']['user'], 'uid': plan['guest']['uid'], 'group': group}}
               for group in plan['guest'].get('strip_groups', [])]
     steps += [
         {'step': 'guest', 'data': plan['guest']},
@@ -3498,12 +3785,16 @@ def run_update(env, journal, state, verified, program_bytes, signed, report, pla
 
 def restart_session(env, allow_untested, sample_seconds):
     """Stop DosPlex and start it again, so that it runs the release that is now current, with the layout it had."""
-    layout = ((read_state(env) or {}).get('trial') or {}).get('layout')
+    trial = (read_state(env) or {}).get('trial') or {}
+    layout = trial.get('layout')
+    quad = bool(trial.get('quadplex'))      # QuadPlex comes back as QuadPlex, with the saved accounts
     created, proc = launch_worker(env, 'stop', {})
     if created is not None or proc.returncode != 0:
         finish_worker(env, 'stop', created, proc)
     start_client(env, argparse.Namespace(main_hid=None, guest_hid=None, output_mode=None, sample_seconds=sample_seconds,
-                                         allow_untested=allow_untested, keep_on_failure=False, layout=layout, boot=False))
+                                         allow_untested=allow_untested, keep_on_failure=False,
+                                         layout=None if quad else layout, boot=False,
+                                         quadplex=quad))
 
 
 def finish_change(env, args, what, was_running, before, after):
@@ -3898,6 +4189,27 @@ class Display:
         return {'restored': True, 'converged': converged, 'note': note}
 
 
+# SteamOS's /usr/lib/steamos/steam-short-session-tracker appends one line to this file each time its Steam session
+# stops less than 60 seconds after it started, and repairs Steam (a factory client over the main player's, first-run
+# questions again) when a session starts and the file has 3 or more lines. DosPlex ends stock sessions on purpose and
+# quickly, so it clears the marks at the moments when the short session was its own doing.
+SHORT_SESSION_MARKS = '/tmp/steamos-short-session-tracker'
+
+
+def clear_short_session_marks(env, account):
+    """Remove SteamOS's short-session marks when they are a regular file of the main player's account. Never opens or
+    follows anything (/tmp is sticky and this runs as root); never fails a start or a stop. True when a file was removed."""
+    path = env.path(SHORT_SESSION_MARKS)
+    try:
+        info = os.lstat(path)
+        if not stat.S_ISREG(info.st_mode) or not env.owned_by(info, account.uid):
+            return False
+        os.unlink(path)
+        return True
+    except OSError:
+        return False
+
+
 class Session:
     """start and stop, running in the worker (a transient system service) with the journal locked."""
 
@@ -3905,7 +4217,7 @@ class Session:
         self.env, self.journal, self.state = env, journal, state
         self.account = user_entry(env, state['main_user'])
         if self.account is None:
-            raise DosplexError('the main user %s no longer exists' % state['main_user'])
+            raise DosplexError('the main account %s no longer exists (its name comes from %s, or is the default)' % (state['main_user'], PLAYERS_CONF))
         self.release = env.opt / state['release']
         self.seeds = Seeds(self.release)
         self.tx = None
@@ -3964,8 +4276,12 @@ class Session:
         if target['kind'] == 'builtin':
             check_panel_mode(target, opts.get('output_mode'))
             output_mode = None
+        quad = opts.get('quadplex')
+        if quad and (layout != 'vertical' or opts.get('boot')):
+            raise DosplexError('--quadplex is its own layout; it does not go with --layout or --boot')
         tx = self.tx = self.journal.begin('start', hids=hids, output_mode=output_mode, layout=layout,
-                                          boot=bool(opts.get('boot')), allow_untested=bool(opts.get('allow_untested')))
+                                          boot=bool(opts.get('boot')), allow_untested=bool(opts.get('allow_untested')),
+                                          **({'quadplex': quad} if quad else {}))
         for note in notes:
             tx.note(note)
         try:
@@ -3977,10 +4293,12 @@ class Session:
     def _start(self, tx, opts, hids, output_mode, layout='vertical'):
         env, state = self.env, self.state
         check_current(env, state)
+        check_players_match_install(env, state)
         verified = verify_directory(self.release, state['manifest_sha256'], installed_uid=env.trusted_uid)
         tx.run('verify-release', {'release': state['release'], 'files': len(verified.files)}, lambda d: {})
         # A controller is never listened to for a start, asleep or awake: nothing is sampled here.
-        report = preflight(env, verified.manifest, op='start', user=state['main_user'], hids=hids, sample_seconds=0)
+        report = preflight(env, verified.manifest, op='start', user=state['main_user'], hids=hids, sample_seconds=0,
+                           others=other_players(state))
         warnings = start_acceptance(report, state, bool(opts.get('allow_untested')),
                                     bool(opts.get('boot') or opts.get('unattended')))
         for warning in warnings:
@@ -4021,12 +4339,22 @@ class Session:
                                  'running.' % (BOOT_IDLE_SECONDS // 60)}[waited['outcome']])
                 tx.end('complete', note='boot start skipped: ' + waited['outcome'])
                 return 0
+        clear_short_session_marks(env, self.account)    # the mark the previous stop's switch to Desktop mode left
         host = tx.run('host-mode', self._plan_host_mode(boot), self._host_mode)
         if not boot:
             tx.run('idle-steam', {}, self._wait_idle)
         deck = bool(builtin_deck(env))    # a Steam Deck: Main's controls are the built-in ones
-        trial = tx.run('trial', {'before': [str(p) for p in trial_roots(env)], 'deck': deck, 'layout': layout},
-                       self._start_trial)
+        quad = opts.get('quadplex')
+        quad_accounts = []
+        if quad:
+            for plan in plan_quad_accounts(env, self.journal, state, quad['users']):
+                step = tx.run('quad-account:' + plan['user'], plan, lambda d: apply_quad_account(env, tx, d))
+                quad_accounts.append(step)
+        trial_data = {'before': [str(p) for p in trial_roots(env)], 'deck': deck, 'layout': layout}
+        if quad:
+            trial_data['quadplex'] = list(quad['users'])
+        trial = tx.run('trial', trial_data, self._start_trial)
+        clear_short_session_marks(env, self.account)    # the mark that stopping the stock Steam wrote
         tx.run('controllers', {'trial': trial['root'], 'main': hids[0], 'guest': hids[1], 'deck': deck,
                                'layout': layout}, self._controllers)
         if output_mode:
@@ -4035,7 +4363,8 @@ class Session:
 
         def running(data):
             changes = dict(
-                trial={'root': trial['root'], 'started_utc': utc_now(), 'tx': token_of(tx), 'layout': layout},
+                trial=dict({'root': trial['root'], 'started_utc': utc_now(), 'tx': token_of(tx), 'layout': layout},
+                           **({'quadplex': True} if quad else {})),
                 session={'original': host['original'], 'desktop_session': host['desktop_session'],
                          'switched': host['switched']},
                 controllers={'main': hids[0], 'guest': hids[1]} if opts.get('remember') else state.get('controllers'),
@@ -4043,6 +4372,10 @@ class Session:
                 untested_observed=state.get('untested_observed') if warnings else (
                     report.observed if report.untested() else None),
                 boot_warnings=warnings or None)
+            if quad:
+                changes['quadplex'] = {'users': list(quad['users']), 'accounts': [
+                    {key: account.get(key) for key in ('user', 'uid', 'gid', 'home', 'origin', 'home_mode_before')}
+                    for account in quad_accounts]}
             self.save_state(**changes)
             return {}
         tx.run('running', {'trial': trial['root']}, running)
@@ -4116,8 +4449,12 @@ class Session:
                           'a normal start.' % marker)
             else:
                 self.note('This release cannot start with test hooks; %s is ignored.' % marker)
+        if data.get('quadplex'):
+            if 'quad_users' not in inspect.signature(trial.start).parameters:
+                raise DosplexError('this release cannot start with --quadplex')
+            deck['quad_users'] = list(data['quadplex'])
         result = trial.start(self.release, self.state['manifest_sha256'], 120, self.state['main_user'],
-                             GUEST_USER, device_view=True, keep_session=True, **deck)
+                             (self.state.get('guest') or {}).get('user') or player_accounts(self.env)[1], device_view=True, keep_session=True, **deck)
         root = self.check_root(result['root'])
         return {'root': str(root)}
 
@@ -4131,16 +4468,21 @@ class Session:
         unassigned = result.get('unassigned') if isinstance(result, dict) else None
         if not unassigned:
             return {}
-        self.note("Controller slots of the receiver: %s. The first controller that wakes is Main's, the next is the "
-                  "second player's while they have none; Devices in the menu changes it." % ', '.join(unassigned))
+        deck_own = bool(data.get('deck'))
+        self.note('Controller slots of the receiver: %s. %s%s' % (
+            ', '.join(unassigned), "The Steam Deck's own controls are Main's. " if deck_own else '',
+            first_controller_rule(deck_own)))
         return {'unassigned': unassigned}
+
+    def _quad_mutated(self, steps):
+        return any(step.startswith('quad-account:') for step in steps)
 
     MUTATING = ('recover-ended-session', 'forget-stale-trial', 'restore-stale-display', 'host-mode', 'idle-steam',
                 'trial', 'controllers', 'display-mode', 'running')
 
     def _abort_start(self, tx, error, keep):
         # A command that timed out reaches the person as a plain sentence (see plain_error), never as its command line.
-        if keep or not any(step in self.MUTATING for step in tx.steps()):
+        if keep or not (any(step in self.MUTATING for step in tx.steps()) or self._quad_mutated(tx.steps())):
             tx.end('failed', error=plain_error(error))
             if keep:
                 tx.note('Start failed (%s). The partly started session is kept for inspection; run: sudo dosplex '
@@ -4177,6 +4519,10 @@ class Session:
             tx.run('rollback-session', {'root': root, 'host': host}, lambda d: self.stop_logic(d['root'], d['host']))
         elif tx.status('rollback-session') == 'intent':
             tx.redo('rollback-session', lambda d: self.stop_logic(d['root'], d['host']))
+        # Extra accounts this start created and nothing used go away again (a kept one stays, as with Guest).
+        for name, entry in list(tx.steps().items()):
+            if name.startswith('quad-account:') and entry['status'] in ('intent', 'done'):
+                tx.undo(name, lambda data, result: undo_quad_account(self.env, tx, data, result))
 
     # --- stop ----------------------------------------------------------------------------------
     def stop_logic(self, root, host):
@@ -4197,6 +4543,7 @@ class Session:
         env.fault('stop:inner:recovered')
         display = Display(env, self.account).restore()
         env.fault('stop:inner:display-restored')
+        clear_short_session_marks(env, self.account)    # before any switch to Desktop mode
         switched = False
         if host and host.get('switched') and host.get('original') == 'desktop' and host.get('desktop_session'):
             defaults = (self.state.get('defaults') or {})
@@ -4242,7 +4589,25 @@ class Session:
         except DosplexError as error:
             self.note('Steam was not asked to quit first (%s); the session is stopped as it is.' % plain_error(error))
 
-    def stop(self):
+    def desktop_session_for_stop(self, host):
+        """The Desktop session to ask steamosctl for: the start's own record, else the one running now, else the
+        default the install found. None leaves the choice to steamosctl."""
+        return ((host or {}).get('desktop_session') or host_desktop_session(self.env, self.account)
+                or (self.state.get('defaults') or {}).get('desktop_session') or None)
+
+    def _switch_to_desktop(self, data):
+        """The last step of `stop --to-desktop`. A switch that fails never undoes the stop: it is said, with the way
+        by hand."""
+        self.note('Switching SteamOS to Desktop mode.')
+        try:
+            steamosctl(self.env, self.account, 'switch-to-desktop-mode', *([data['session']] if data.get('session') else []))
+        except (DosplexError, subprocess.TimeoutExpired, OSError) as error:
+            self.note('DosPlex is off, but SteamOS could not be switched to Desktop mode (%s). Switch from the Steam '
+                      'menu: Power, Switch to Desktop.' % plain_error(error))
+            return {'returned_to_desktop': False}
+        return {'returned_to_desktop': True}
+
+    def stop(self, to_desktop=False):
         root = self.trial_alive()
         stale = self.state.get('trial')
         leftover = Display(self.env, self.account).record()
@@ -4250,7 +4615,9 @@ class Session:
         if root is None and not stale and not leftover:
             say('DosPlex is not running.')
             return 0
-        tx = self.tx = self.journal.begin('stop', root=str(root) if root else None)
+        # The wish goes into the transaction's own first record, so that `dosplex repair` can finish it.
+        tx = self.tx = self.journal.begin('stop', root=str(root) if root else None,
+                                          **({'to_desktop': True} if to_desktop else {}))
         try:
             session = self.state.get('session') or {}
             result = tx.run('stop-session', {'root': str(root) if root else None, 'host': session},
@@ -4260,6 +4627,9 @@ class Session:
             raise
         tx.note('DosPlex stopped; Steam is back to normal%s.'
                 % (' (Desktop mode restored)' if result.get('returned_to_desktop') else ''))
+        if to_desktop and not result.get('returned_to_desktop'):
+            # (A start from Desktop mode has just been taken back to it by the stop itself.)
+            tx.run('desktop-switch', {'session': self.desktop_session_for_stop(session)}, self._switch_to_desktop)
         tx.end('complete')
         return 0
 
@@ -4537,6 +4907,36 @@ Icon=input-gaming
 Terminal=false
 Categories=Game;
 """
+# The menu entry of the visual installer: written beside the application entry, removed with it.
+SETUP_DESKTOP = '.local/share/applications/org.dosplex.Setup.desktop'
+SETUP_DESKTOP_TEXT = """[Desktop Entry]
+Type=Application
+Name=DosPlex Setup
+Comment=Install, update or remove DosPlex
+Exec=/usr/bin/python3 /opt/dosplex/current/bin/dosplex-setup
+Icon=/opt/dosplex/current/share/dosplex/icons/dosplex.png
+Terminal=false
+Categories=System;Settings;
+StartupWMClass=org.dosplex.Setup
+"""
+# SteamOS's own "Return to Gaming Mode" shortcut is only an icon on the desktop. When it is there (the skeleton of new
+# accounts has it), a menu entry beside "DosPlex Setup" runs the installer program, which launches it. Its icon is
+# SteamOS's own when that file names one in a safe way, else DosPlex's.
+RETURN_DESKTOP = '.local/share/applications/org.dosplex.ReturnToGamingMode.desktop'
+RETURN_SKEL = '/etc/skel/Desktop/Return.desktop'
+RETURN_ICON_FALLBACK = '/opt/dosplex/current/share/dosplex/icons/dosplex.png'
+RETURN_DESKTOP_TEXT = """[Desktop Entry]
+Type=Application
+Name=Return to Gaming Mode
+Comment=Leave the desktop and go back to Steam's Gaming Mode
+Exec=/usr/bin/python3 /opt/dosplex/current/bin/dosplex-setup --return-to-gaming
+Icon=%s
+Terminal=false
+Categories=System;
+StartupNotify=false
+"""
+RETURN_ICON_LINE = re.compile(r'(?m)^Icon=(.*)$')
+RETURN_ICON_SAFE = re.compile(r'[A-Za-z0-9._-]{1,64}')
 ENTRY_LAUNCHER = 'Desktop/DosPlex.desktop'      # the same entry on the main user's desktop, when there is one
 
 
@@ -4554,8 +4954,47 @@ def entry_files(env, state):
                      env.var / 'start-service.json': config},
             'desktop': ENTRY_DESKTOP_TEXT % names,
             'desktop_ours': [ENTRY_DESKTOP_TEXT % names, earlier_name(ENTRY_DESKTOP_TEXT % names),
-                             ENTRY_DESKTOP_TEXT_ALPHA_5 % names]}
+                             ENTRY_DESKTOP_TEXT_ALPHA_5 % names],
+            'setup': SETUP_DESKTOP_TEXT, 'setup_ours': [SETUP_DESKTOP_TEXT],
+            'return': return_entry_text(env), 'return_ours': [RETURN_DESKTOP_TEXT % RETURN_ICON_FALLBACK]}
 
+
+def return_entry_text(env):
+    """The "Return to Gaming Mode" menu entry as it is written here, or None when SteamOS's own shortcut is not in
+    the skeleton (there is nothing to launch then). Its icon is the first Icon= line of that shortcut when the value
+    is a plain icon name, else DosPlex's own."""
+    path = env.path(RETURN_SKEL)
+    try:
+        if not path.is_file():
+            return None
+        found = RETURN_ICON_LINE.search(path.read_text(errors='replace'))
+    except OSError:
+        return None
+    icon = found.group(1).strip() if found else ''
+    return RETURN_DESKTOP_TEXT % (icon if RETURN_ICON_SAFE.fullmatch(icon) else RETURN_ICON_FALLBACK)
+
+
+def without_icon(text):
+    return RETURN_ICON_LINE.sub('Icon=', text)
+
+
+def return_entry_current(env, files):
+    """Whether the "Return to Gaming Mode" menu entry needs nothing: SteamOS has no such shortcut (then a text of ours
+    that is left is stale), it is this release's text, or it is somebody else's. A missing file is not current."""
+    path = env.path(files['account'].home) / RETURN_DESKTOP
+    if os.path.islink(path):
+        return True
+    try:
+        found = path.read_text() if lexists(path) and path.is_file() else None
+    except OSError:
+        return True
+    if files['return'] is None:
+        return found is None or without_icon(found) not in [without_icon(t) for t in files['return_ours']]
+    if not lexists(path):
+        return False
+    if found is None:
+        return True
+    return found == files['return'] or without_icon(found) not in [without_icon(t) for t in files['return_ours']]
 
 def launcher_current(env, files):
     """Whether the launcher on the main user's desktop needs nothing: there is no ~/Desktop folder, or the file there
@@ -4578,13 +5017,32 @@ def launcher_current(env, files):
         return True
 
 
+def setup_entry_current(env, files):
+    """Whether the "DosPlex Setup" menu entry needs nothing: it is this release's text, or it is somebody else's (a
+    link or a file that is not dosplex's is left alone). A missing file or an earlier text of ours is not current."""
+    path = env.path(files['account'].home) / SETUP_DESKTOP
+    if os.path.islink(path):
+        return True
+    if not lexists(path):
+        return False
+    try:
+        if not path.is_file():
+            return True
+        found = path.read_bytes()
+    except OSError:
+        return True
+    if found == files['setup'].encode():
+        return True
+    return found not in [text.encode() for text in files['setup_ours']]
+
+
 def entry_facts(env, state):
     """What of the entry is on disk: 'present' (all of it, as dosplex writes it), 'foreign' (a file or link there
     that is not dosplex's, named), and which root files existed, for an undo."""
     files = entry_files(env, state)
     if files is None:
         return {'present': False, 'foreign': 'the main user %r is not an account on this device' % state.get('main_user'),
-                'existed': []}
+                'existed': [], 'setup_current': True, 'return_current': True}
     existed, foreign, same = [], None, True
     for path, text in files['root'].items():
         if lexists(path):
@@ -4610,6 +5068,8 @@ def entry_facts(env, state):
         desktop_same = False
     desktop_same = desktop_same and launcher_current(env, files)
     return {'present': same and desktop_same and not foreign, 'foreign': foreign, 'existed': existed,
+            'setup_current': setup_entry_current(env, files),
+            'return_current': return_entry_current(env, files),
             'wants_existed': lexists(files['wants']), 'link_existed': lexists(link)}
 
 
@@ -4620,7 +5080,28 @@ def entry_desktop(env, files, action):
     argv = [env.python, '-c', USER_ENTRY_SCRIPT, str(home), action]
     if env.real:
         argv = ['runuser', '-u', account.name, '--'] + argv
-    env.run(argv, input=json.dumps(files['desktop_ours']).encode(), timeout=20)
+    given = {'entry': files['desktop_ours'], 'setup': files['setup_ours'],
+             'return': files['return'], 'return_ours': files['return_ours']}
+    env.run(argv, input=json.dumps(given).encode(), timeout=20)
+
+
+def repair_main_activity(env, state, say_line):
+    """As the main user: put KDE's current activity right when the desktop inside an older DosPlex overwrote it
+    (SteamOS's Desktop mode then shows no icons). Says one line only when something changed; never raises."""
+    try:
+        account = user_entry(env, (state or {}).get('main_user') or '')
+        helper = env.path(ENTRY_LIBEXEC) / 'dosplex-desktop-environment.py'
+        if account is None or not helper.is_file() or helper.is_symlink():
+            return
+        argv = [env.python, '-c', USER_ACTIVITY_SCRIPT, str(helper), str(env.path(account.home))]
+        if env.real:
+            argv = ['runuser', '-u', account.name, '--'] + argv
+        done = env.run(argv, check=False, timeout=20)
+        if done.stdout.strip() == 'changed':
+            say_line("KDE's current desktop activity was reset for %s (the desktop inside an older DosPlex had "
+                     "overwritten it)." % account.name)
+    except Exception:
+        pass
 
 
 def apply_entry(env, tx, data):
@@ -4647,6 +5128,8 @@ def remove_entry_files(env, state, only=None):
         return False
     desktop = env.path(files['account'].home) / ENTRY_DESKTOP
     if not (lexists(files['link']) or lexists(desktop) or lexists(env.path(files['account'].home) / ENTRY_LAUNCHER)
+            or lexists(env.path(files['account'].home) / SETUP_DESKTOP)
+            or lexists(env.path(files['account'].home) / RETURN_DESKTOP)
             or any(lexists(path) for path in files['root'])):
         return False            # never set up, or gone already: nothing to stop and nothing to reload
     removed = False
@@ -4746,26 +5229,88 @@ STEAM_CONFIRM_SECONDS = 6.0     # how long after it returned Steam may take to w
 STEAM_RETRY = 'sudo /opt/dosplex/bin/dosplex entry on'
 
 
-def steam_library_has_dosplex(env, account):
-    """Whether any Steam account of the main user lists DosPlex as a non-Steam game: shortcuts.vdf is binary, and
-    the start client's file name is in it when the entry was added. What cannot be read counts as "no"."""
-    userdata = env.path(account.home) / '.local/share/Steam/userdata'
+STEAM_LOGINUSERS_MAX = 64 * 1024
+STEAM_ID64_BASE = 76561197960265728
+STEAM_ACCOUNT_BLOCK = re.compile(r'"(\d{17})"\s*\{([^{}]*)\}')
+STEAM_MOST_RECENT = re.compile(r'"mostrecent"\s+"1"', re.IGNORECASE)
+
+
+def read_steam_file(path, limit):
+    """The first `limit` bytes of a Steam file below the main user's home, or None: no link is followed (not the
+    file, not the folder it is in) and what cannot be read "does not tell"."""
     try:
-        folders = sorted(userdata.glob('*/config'))
+        if path.parent.is_symlink() or not stat.S_ISREG(os.lstat(path).st_mode):
+            return None
+        fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        with os.fdopen(fd, 'rb') as stream:
+            return stream.read(limit)
     except OSError:
-        return False
+        return None
+
+
+def steam_account_folder(env, account):
+    """The name of the userdata folder of the Steam account in use by the main user, or None. loginusers.vdf names
+    it (MostRecent); when it is silent, the folder whose localconfig.vdf changed last is the one."""
+    steam = env.path(account.home) / '.local/share/Steam'
+    data = read_steam_file(steam / 'config/loginusers.vdf', STEAM_LOGINUSERS_MAX)
+    if data:
+        for match in STEAM_ACCOUNT_BLOCK.finditer(data.decode('utf-8', 'replace')):
+            if STEAM_MOST_RECENT.search(match.group(2)):
+                number = int(match.group(1)) - STEAM_ID64_BASE
+                if number > 0:
+                    return str(number)
+    userdata = steam / 'userdata'
+    try:
+        if userdata.is_symlink():
+            return None
+        folders = sorted(userdata.iterdir())
+    except OSError:
+        return None
+    newest, newest_time = None, None
     for folder in folders:
-        path = folder / 'shortcuts.vdf'
         try:
-            if folder.is_symlink() or folder.parent.is_symlink() or not stat.S_ISREG(os.lstat(path).st_mode):
+            if not folder.name.isdigit() or folder.is_symlink() or not folder.is_dir():
                 continue
-            fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
-            with os.fdopen(fd, 'rb') as stream:
-                if STEAM_CLIENT_NAME in stream.read(STEAM_SHORTCUTS_MAX):
-                    return True
+            config = folder / 'config' / 'localconfig.vdf'
+            if folder.joinpath('config').is_symlink() or not stat.S_ISREG(os.lstat(config).st_mode):
+                continue
+            changed = os.lstat(config).st_mtime
         except OSError:
             continue
-    return False
+        if newest_time is None or changed > newest_time:
+            newest, newest_time = folder.name, changed
+    return newest
+
+
+def steam_folder_has_dosplex(env, account, name):
+    """Whether the userdata folder `name` lists DosPlex as a non-Steam game: shortcuts.vdf is binary, and the start
+    client's file name is in it when the entry was added."""
+    userdata = env.path(account.home) / '.local/share/Steam/userdata'
+    try:
+        if userdata.is_symlink() or (userdata / name).is_symlink():
+            return False
+    except OSError:
+        return False
+    data = read_steam_file(userdata / name / 'config/shortcuts.vdf', STEAM_SHORTCUTS_MAX)
+    return data is not None and STEAM_CLIENT_NAME in data
+
+
+def steam_library_has_dosplex(env, account):
+    """Whether the Steam account in use by the main user lists DosPlex as a non-Steam game. With no such account,
+    or when its file cannot be read, the answer is no."""
+    name = steam_account_folder(env, account)
+    return name is not None and steam_folder_has_dosplex(env, account, name)
+
+
+def steam_library_elsewhere(env, account):
+    """Whether another Steam account of the main user lists DosPlex (and the one in use does not)."""
+    current = steam_account_folder(env, account)
+    userdata = env.path(account.home) / '.local/share/Steam/userdata'
+    try:
+        names = [folder.name for folder in sorted(userdata.iterdir()) if folder.name.isdigit()]
+    except OSError:
+        return False
+    return any(name != current and steam_folder_has_dosplex(env, account, name) for name in names)
 
 
 def add_to_steam_library(env, account, state):
@@ -4827,6 +5372,8 @@ def entry_status_text(env, state, facts):
     account = user_entry(env, state.get('main_user') or '')
     if account is not None and steam_library_has_dosplex(env, account):
         return 'ready, in Steam\'s library'
+    if account is not None and steam_library_elsewhere(env, account):
+        return 'ready, not in the library of the Steam account in use; run: %s' % STEAM_RETRY
     return 'ready, not yet added to Steam\'s library (sudo dosplex entry on adds it)'
 
 
@@ -4840,6 +5387,8 @@ def ensure_entry(env):
         with journal:
             journal.require_clean()
             state = read_state(env)
+            if state:
+                repair_main_activity(env, state, say)
             if not state or state.get('entry') is False:
                 return
             if not env.real and os.environ.get('DOSPLEX_TEST_ENTRY') != '1':
@@ -4848,7 +5397,7 @@ def ensure_entry(env):
             if facts['foreign']:
                 say('The entry for Steam\'s library was not set up: %s.' % facts['foreign'])
                 return
-            if not (facts['present'] and state.get('entry')):
+            if not (facts['present'] and facts['setup_current'] and facts['return_current'] and state.get('entry')):
                 entry_change(env, journal, state, True, 'units')
         # Outside the journal's lock: Steam may take a while to answer.
         try_steam_library(env, state, tail='\nUntil then: sudo dosplex start')
@@ -4875,7 +5424,9 @@ def cmd_entry(env, args):
         facts = entry_facts(env, state)
         if wanted and facts['foreign']:
             raise RefusedError(facts['foreign'])
-        if wanted and facts['present'] and state.get('entry'):
+        if wanted:
+            repair_main_activity(env, state, say)
+        if wanted and facts['present'] and facts['setup_current'] and facts['return_current'] and state.get('entry'):
             say('The entry for Steam\'s library is already set up.')
         else:
             entry_change(env, journal, state, wanted, args.mode)
@@ -5005,9 +5556,11 @@ def apply_guest_exit(env, tx, data):
     """Keep Guest (the default) or, after an interactive confirmation, remove the account and its home."""
     if data['action'] == 'none':
         return {'action': 'none'}
+    name = data.get('user') or GUEST_USER
+    env.quad_accounts.add(name)          # the account the state names, whatever players.conf says now
     fact = {key: data.get(key) for key in ('user', 'uid', 'gid', 'home', 'origin')}
     if data['action'] == 'keep':
-        entry = user_entry(env, GUEST_USER)
+        entry = user_entry(env, name)
         before = data.get('home_mode_before')
         if (data.get('origin', '').startswith('adopted') and before is not None and entry is not None
                 and entry.uid == data['uid'] and entry.home == data['home']):
@@ -5021,22 +5574,56 @@ def apply_guest_exit(env, tx, data):
         return dict(fact, action='kept')
     if data.get('confirmed_home') != data['home']:
         raise DosplexError('removing Guest was not confirmed')
-    entry = user_entry(env, GUEST_USER)
+    entry = user_entry(env, name)
     if entry is not None:
         if entry.uid != data['uid'] or entry.home != data['home']:
             raise DosplexError('the guest account is not the one that was confirmed; nothing was removed')
-        wait_for_guest_to_leave(env, entry.uid)
+        wait_for_guest_to_leave(env, entry.uid, user=name)
         remove_guest_account(env, entry)
     else:
         remove_guest_home(env, data['home'], data['uid'])
     return dict(fact, action='removed')
 
 
+def apply_quad_account_exit(env, tx, data):
+    """Remove one extra QuadPlex account and its home, after the confirmation of its home; same checks as Guest's."""
+    fact = {key: data.get(key) for key in ('user', 'uid', 'gid', 'home', 'origin')}
+    if data.get('action') != 'remove':
+        return dict(fact, action='kept')
+    if data.get('confirmed_home') != data['home']:
+        raise DosplexError('removing %s was not confirmed' % data['user'])
+    allow_quad_account(env, data['user'])
+    entry = user_entry(env, data['user'])
+    if entry is not None:
+        if entry.uid != data['uid'] or entry.home != data['home'] or entry.uid < MIN_UID:
+            raise DosplexError('the %s account is not the one that was confirmed; nothing was removed' % data['user'])
+        wait_for_guest_to_leave(env, entry.uid, user=entry.name)
+        remove_guest_account(env, entry)
+    else:
+        remove_guest_home(env, data['home'], data['uid'])
+    return dict(fact, action='removed')
+
+
+def removable_quad_accounts(state):
+    """The extra accounts DosPlex created (or adopted from itself) and so may remove; foreign ones never."""
+    return [a for a in (state or {}).get('quadplex', {}).get('accounts') or []
+            if a.get('origin') in ('created', 'adopted-dosplex') and a.get('user') and a.get('home')]
+
+
+def removable_extras(state, journal):
+    """The extra accounts DosPlex may remove: the installed state's, else what the journal remembers."""
+    if state is not None:
+        return removable_quad_accounts(state)
+    known = journal.extra_history() if journal is not None else {}
+    return [dict(fact, user=user) for user, fact in sorted(known.items()) if fact.get('home') and fact.get('uid') is not None]
+
+
 UNINSTALL_APPLY = {
     'remove-autostart': apply_remove_autostart, 'remove-entry': apply_remove_entry, 'stop-session': apply_stop_session,
     'remove-bus-policies': apply_remove_bus_policies, 'remove-state': apply_remove_state,
     'remove-display-record': apply_remove_display_record, 'remove-cli': apply_remove_cli,
-    'remove-current': apply_remove_current, 'guest': apply_guest_exit, 'remove-release': apply_remove_release,
+    'remove-current': apply_remove_current, 'guest': apply_guest_exit, 'quad-account': apply_quad_account_exit,
+    'remove-release': apply_remove_release,
     'restore-guest-group': apply_restore_guest_group, 'remove-staging': apply_remove_staging,
     'remove-opt': apply_remove_opt,
 }
@@ -5049,7 +5636,7 @@ def guest_fact(journal, state):
     return journal.history() if journal is not None else None
 
 
-def build_uninstall_plan(env, state, fact, remove_guest, confirmed_home):
+def build_uninstall_plan(env, state, fact, remove_guest, confirmed_home, quad_confirmed=None, extras=None):
     plan = []
     if state is not None:
         plan.append({'step': 'remove-autostart', 'data': {}})     # first: a restart in the middle must not start DosPlex
@@ -5067,18 +5654,81 @@ def build_uninstall_plan(env, state, fact, remove_guest, confirmed_home):
         if not remove_guest:        # an account that is going away needs nothing put back
             for group in fact.get('stripped_groups') or []:
                 guest_steps.append({'step': 'restore-guest-group:' + group,
-                                    'data': {'user': GUEST_USER, 'uid': fact['uid'], 'group': group}})
-    if remove_guest:
-        # Guest goes while the program is still installed: when it cannot be removed, `repair` has to exist.
-        plan += guest_steps
+                                    'data': {'user': fact.get('user') or GUEST_USER, 'uid': fact['uid'], 'group': group}})
+    # Accounts that go are removed while the program is still installed: when one cannot be removed, `repair` has to
+    # exist. Accounts that stay get their step afterwards. Every account DosPlex may remove has a step, so that the
+    # journal remembers a kept extra account.
+    going, staying = (guest_steps[:], []) if remove_guest else ([], guest_steps[:])
+    for account in (removable_quad_accounts(state) if extras is None else extras):
+        home = (quad_confirmed or {}).get(account['user'])
+        step = {'step': 'quad-account:' + account['user'],
+                'data': dict(account, action='remove' if home else 'keep', confirmed_home=home)}
+        (going if home else staying).insert(0, step)
+    plan += going
     plan += [{'step': 'remove-cli', 'data': {}}, {'step': 'remove-current', 'data': {}}]
-    if not remove_guest:
-        plan += guest_steps
+    plan += staying
     releases = env.opt / 'releases'
     versions = sorted(e.name for e in releases.iterdir() if VERSION_RE.fullmatch(e.name)) if releases.is_dir() else []
     plan += [{'step': 'remove-release:' + v, 'data': {'version': v}} for v in versions]
     plan += [{'step': 'remove-staging', 'data': {}}, {'step': 'remove-opt', 'data': {}}]
     return plan
+
+
+GIVE_BACK_ADVICE = ('DosPlex is still installed and the games still work. See: sudo dosplex library status. '
+                    'To keep the library, run: sudo dosplex library on')
+
+
+def stop_uninstall_early(journal, message):
+    """The uninstall stops before anything of DosPlex is removed. The background service has no terminal, so the
+    message goes into the journal as a finished (failed) uninstall that finish_worker shows as it is."""
+    tx = journal.begin('uninstall', plan=[])
+    tx.end('failed', error=hint(message), shown=True)
+    raise DosplexError(message)
+
+
+def give_games_back(env, journal, state):
+    """Uninstall, before its transaction: have every shared game go back to its account and the library leave. Returns
+    when the library has left (a dict: {'steam_closed': bool}); raises DosplexError (with what to do) when it has not."""
+    place = state['game_store']
+    tool = game_store_tool(env, state)
+    trial = state.get('trial')
+    if trial and trial.get('root') and lexists(Path(trial['root'])):
+        # The stop's recovery runs the slot, so the store must already be leaving. Without a session the helper marks it.
+        if library_store_mode(env, place) not in ('leaving', 'gone'):
+            store_call(env, tool, 'off', '--root', env.path(place))
+        Session(env, journal, state).stop()         # its recovery runs the slot too
+        state = read_state(env)
+    report, problem, steam = None, None, None
+    if not library_store_gone(env, place):
+        helper = env.opt / state['release'] / 'tools/root-session-trial.py'
+        proc = env.run([env.python, helper, 'library-leave', '--main-user', state['main_user'], '--store',
+                        env.path(place), '--store-tool', tool], check=False, timeout=400)
+        if proc.returncode == 2 and 'usage' in (proc.stderr or '').lower():
+            raise DosplexError('this release cannot give the games back in one step. Run: sudo dosplex library off, '
+                               'restart the machine, then uninstall.')
+        try:
+            answer = json.loads(proc.stdout)
+            report = answer.get('slot') if isinstance(answer, dict) else None
+            problem = answer.get('error') if isinstance(answer, dict) else None
+            steam = answer.get('steam') if isinstance(answer, dict) else None
+        except ValueError:
+            pass
+        if not isinstance(report, dict):
+            report = None
+        if report is None and not problem:
+            lines = [line for line in (proc.stderr or '').strip().splitlines() if line.strip()]
+            problem = lines[-1] if lines else 'the helper exited with status %d' % proc.returncode
+    gone = library_store_gone(env, place)
+    if not gone and not (report is not None and report.get('left') is True):
+        if report is None and problem and library_store_mode(env, place) == 'on':
+            raise DosplexError('%s Nothing was changed.' % problem)
+        what = library_slot_summary(report) if report is not None else problem
+        if report is not None and problem:
+            what = '%s (%s)' % (what, problem)
+        raise DosplexError('the games could not all be given back: %s. %s' % (what, GIVE_BACK_ADVICE))
+    if read_state(env).get('game_store'):
+        finish_library_leave(env, journal, place)
+    return {'steam_closed': steam == 'closed'}
 
 
 def worker_uninstall(env, opts):
@@ -5088,10 +5738,23 @@ def worker_uninstall(env, opts):
     with journal:
         journal.require_clean()
         state = read_state(env)
+        gave_back, steam_closed = False, False
+        if opts.get('give_games_back') and state is not None and state.get('game_store'):
+            try:
+                steam_closed = bool((give_games_back(env, journal, state) or {}).get('steam_closed'))
+            except DosplexError as error:
+                stop_uninstall_early(journal, str(error))
+            gave_back = True
+            state = read_state(env)
         fact = guest_fact(journal, state)
         remove = bool(opts.get('remove_guest'))
-        plan = build_uninstall_plan(env, state, fact, remove, opts.get('confirmed_home'))
+        plan = build_uninstall_plan(env, state, fact, remove, opts.get('confirmed_home'), opts.get('quad_confirmed'),
+                                    removable_extras(state, journal))
         tx = journal.begin('uninstall', remove_guest=remove, confirmed_home=opts.get('confirmed_home'), plan=plan)
+        if gave_back:
+            tx.note('Every shared game is back with its account.')
+            if steam_closed:
+                tx.note('Steam was closed for this. Open it again when you want.')
         try:
             complete_plan(env, tx, UNINSTALL_APPLY)
         except BaseException as error:
@@ -5137,7 +5800,7 @@ def uninstall_leftovers(env, tx, guest):
     with contextlib.suppress(Exception):
         accounts = [main] if main is not None else []
         if guest.get('action') == 'kept':
-            accounts.append(user_entry(env, GUEST_USER))
+            accounts.append(user_entry(env, guest.get('user') or GUEST_USER))
         if any(has_steam_setting_marker(env, account) for account in accounts if account is not None):
             lines.append('Two Steam settings that DosPlex switched on stay as they are: Maximum Game Resolution (Native) '
                          'and Enable Native Resolution on External Displays. Change them in Steam if you want.')
@@ -5294,7 +5957,8 @@ def repair_uninstall(env, journal, tx):
     skipped = None
     for item in tx.plan:
         step = item['step']
-        if step == 'guest' and item['data'].get('action') == 'remove' and tx.status(step) not in ('done', 'skipped'):
+        if (step == 'guest' or step.startswith('quad-account:')) and item['data'].get('action') == 'remove' \
+                and tx.status(step) not in ('done', 'skipped'):
             tx.skip(step, 'removing Guest needs a fresh confirmation')
     complete_plan(env, tx, UNINSTALL_APPLY)
     guest = tx.steps().get('guest', {}).get('result', {})
@@ -5305,6 +5969,9 @@ def repair_uninstall(env, journal, tx):
             guest['action'] = 'kept'
     if skipped:
         tx.note('Guest was not removed: removing it needs a new confirmation.')
+    for item in tx.plan:
+        if item['step'].startswith('quad-account:') and tx.status(item['step']) == 'skipped':
+            tx.note('%s was not removed: removing it needs a new confirmation.' % item['data'].get('user'))
     clear = finish_uninstall(env, tx, guest)
     tx.end('complete', guest=guest, repaired=True, clear_var=clear)
 
@@ -5335,6 +6002,13 @@ def repair_stop(env, journal, tx):
     elif status != 'done':
         tx.run('stop-session', {'root': tx.begin.get('root'), 'host': state.get('session')}, apply)
     tx.note('The interrupted stop was finished.')
+    if tx.begin.get('to_desktop') is True and not tx.steps()['stop-session']['result'].get('returned_to_desktop'):
+        status = tx.status('desktop-switch')
+        if status == 'intent':
+            tx.redo('desktop-switch', session._switch_to_desktop)
+        elif status == 'absent':
+            host = tx.steps()['stop-session']['data'].get('host') or state.get('session')
+            tx.run('desktop-switch', {'session': session.desktop_session_for_stop(host)}, session._switch_to_desktop)
     tx.end('complete', repaired=True)
 
 
@@ -5381,7 +6055,10 @@ def trial_status(env, state):
     if guard and DOSPLEX_UNIT.fullmatch(guard) and env.which('systemctl'):
         proc = env.run(['systemctl', 'is-active', guard], check=False, timeout=15)
         details['sleep_guard_active'] = proc.stdout.strip() == 'active'
-    for side, name in (('left', 'Main'), ('right', 'Guest')):
+    names = [('left', 'Main'), ('right', 'Guest')]
+    if trial.get('quadplex'):
+        names += [('side3', 'Player3'), ('side4', 'Player4')]
+    for side, name in names:
         session = read_small_json(root / 'sides' / side / 'session.json') or {}
         accounts = session.get('controller_tour_accounts')
         details['sides'][name] = {'side': side, 'owner': session.get('owner'), 'lifecycle': session.get('lifecycle'),
@@ -5418,6 +6095,9 @@ def collect_status(env):
                 kept = journal.history()
                 if kept:
                     info['guest_kept'] = kept
+                extras = journal.extra_history()
+                if extras:
+                    info['extras_kept'] = {user: fact.get('home') for user, fact in sorted(extras.items())}
     finally:
         if journal is not None:
             journal.close()
@@ -5426,7 +6106,7 @@ def collect_status(env):
     info.update(installed=True, version=state['version'], commit=state['commit'],
                 manifest_sha256=state['manifest_sha256'], installed_utc=state.get('installed_utc'),
                 release=str(env.opt / state['release']), previous=state.get('previous'),
-                guest=state.get('guest'), untested=state.get('untested') or [], controllers=state.get('controllers'),
+                guest=state.get('guest'), quadplex=state.get('quadplex'), untested=state.get('untested') or [], controllers=state.get('controllers'),
                 output_mode=state.get('output_mode'), main_user=state.get('main_user'), signed=state.get('signed'),
                 program=state.get('cli'), migrated_from=state.get('migrated_from'), game_store=state.get('game_store'),
                 game_store_mode=library_store_mode(env, state['game_store']) if state.get('game_store') else None,
@@ -5469,6 +6149,9 @@ def format_status(info):
         if info.get('guest_kept'):
             lines.append('Guest was kept from an earlier install: %s (remove with: sudo dosplex uninstall --remove-guest)'
                          % info['guest_kept'].get('home'))
+        if info.get('extras_kept'):
+            lines.append('Extra QuadPlex accounts were kept from an earlier install: %s (remove with: sudo dosplex '
+                         'uninstall --remove-extra-accounts)' % ', '.join('%s (%s)' % item for item in info['extras_kept'].items()))
     else:
         lines = ['DosPlex %s (commit %s)' % (info['version'], info['commit'][:9]),
                  '  manifest: %s' % info['manifest_sha256'],
@@ -5479,7 +6162,7 @@ def format_status(info):
         if info.get('program'):
             lines.append('  program: dosplex %s' % info['program'].get('version'))
         if info.get('game_store'):
-            lines.append('  Shared game library: %s (%s), experimental' % ({
+            lines.append('  Shared game library: %s (%s)' % ({
                 'leaving': 'leaving, every game goes back to its account at the next restart of the machine or start '
                            'of DosPlex',
                 'gone': 'off, every game is back with its account; what is left of it goes at the next restart of '
@@ -5498,6 +6181,9 @@ def format_status(info):
         lines.append('  Guest: %s (uid %s), home %s, %s' % (guest.get('user'), guest.get('uid'), guest.get('home'),
                      {'created': 'created by DosPlex', 'adopted-dosplex': 'adopted (earlier DosPlex account)',
                       'adopted-foreign': 'adopted (existing account)'}.get(guest.get('origin'), 'origin unknown')))
+        quad = info.get('quadplex')
+        if quad:
+            lines.append('  QuadPlex (experimental): extra accounts %s' % ', '.join(quad.get('users') or []))
         if info['untested']:
             lines.append('  Installed on an untested configuration (--allow-untested): ' + ', '.join(info['untested']))
         trial = info['trial']
@@ -5584,6 +6270,8 @@ def finish_worker(env, op, created, proc):
         if op == 'uninstall':
             clear_dosplex_folder(env, created)
         return 0
+    if created is not None and created.ended and created.records[-1].get('shown'):
+        raise DosplexError(created.records[-1]['error'])
     if created is not None and created.ended:
         raise DosplexError('%s did not finish: %s' % (op, created.records[-1].get('error') or created.outcome))
     if created is not None and created.errors():
@@ -5629,6 +6317,7 @@ def cmd_preflight(env, args):
         if state:
             manifest = verify_directory(env.opt / state['release'], state['manifest_sha256'],
                                         installed_uid=env.trusted_uid).manifest
+    resolve_main_user(env, args)
     hids = requested_hids(env, args.main_hid, args.guest_hid)
     report = preflight(env, manifest, op='check', user=args.main_user, hids=hids, sample_seconds=args.sample_seconds)
     if manifest is not None:
@@ -5720,8 +6409,15 @@ def plan_start(env, args):
                           % (' (it replaces the DuplOS install that is on this device)'
                              if lexists(env.path(LEGACY_OPT)) or lexists(env.path(LEGACY_VAR)) else ''))
     check_current(env, state)
+    check_players_match_install(env, state)
     verified = verify_directory(env.opt / state['release'], state['manifest_sha256'], installed_uid=env.trusted_uid)
     layout, boot = start_layout(args)
+    quad = None
+    if getattr(args, 'quadplex', False):
+        if boot or getattr(args, 'layout', None):
+            raise UsageError('--quadplex is its own layout; it does not go with --layout or --boot')
+        quad = {'users': quad_users_for(env, state)}
+        plan_quad_accounts(env, journal, state, quad['users'])      # refuses before anything changes
     requested = requested_hids(env, args.main_hid, args.guest_hid)
     # A start needs no controller. Remembered slots count only while they still name a receiver slot.
     hids, notes = usable_hids(env, state, requested)
@@ -5733,7 +6429,8 @@ def plan_start(env, args):
         check_panel_mode(target, args.output_mode)
     if boot:
         wait_for_display(env)
-    report = preflight(env, verified.manifest, op='start', user=state['main_user'], hids=hids, sample_seconds=0)
+    report = preflight(env, verified.manifest, op='start', user=state['main_user'], hids=hids, sample_seconds=0,
+                       others=other_players(state))
     unattended = boot or bool(getattr(args, 'unattended', False))
     start_acceptance(report, state, bool(args.allow_untested), unattended)
     for note in notes:
@@ -5743,6 +6440,8 @@ def plan_start(env, args):
                'allow_untested': bool(args.allow_untested),
                'output_mode': list(args.output_mode) if args.output_mode else None,
                'sample_seconds': args.sample_seconds, 'keep_on_failure': bool(getattr(args, 'keep_on_failure', False))}
+    if quad:
+        options['quadplex'] = quad
     return options, probe
 
 
@@ -5771,6 +6470,9 @@ def start_client(env, args):
     if getattr(args, 'boot', False) and boot_in_desktop_mode(env):
         say('DosPlex does not start at boot in Desktop mode; Steam is left as it is.')
         return 0
+    if start_in_progress(env):
+        say(ALREADY_STARTING)
+        return 0
     options, probe = plan_start(env, args)
     if options is None:
         say_already_running(env, probe)
@@ -5785,6 +6487,136 @@ def cmd_start(env, args):
     return start_client(env, args)
 
 
+# --- players ----------------------------------------------------------------------------------------
+
+SEAT_TITLES = {'main': 'Main (top left)', 'guest': 'Guest (top right)', 'player3': 'Player 3 (bottom left, QuadPlex)',
+               'player4': 'Player 4 (bottom right, QuadPlex)'}
+
+
+def made_by_dosplex(state, key, name):
+    """Whether the state says DosPlex created this seat's account. Main is never created."""
+    if state is None or key == 'main':
+        return False
+    if key == 'guest':
+        record = state.get('guest') or {}
+    else:
+        record = quad_account_records(state).get(name) or {}
+    return record.get('user') == name and record.get('origin') in ('created', 'adopted-dosplex')
+
+
+def players_report(env):
+    state = read_state(env)
+    configured, exists = read_players_conf(env)
+    names = player_accounts(env)
+    lines = ['Accounts (%s)' % (PLAYERS_CONF if exists else 'defaults; %s does not exist' % PLAYERS_CONF)]
+    journal = Journal.open(env)
+    try:
+        history = journal.extra_history() if journal is not None else {}
+    finally:
+        if journal is not None:
+            journal.close()
+    for key, name in zip(PLAYER_KEYS, names):
+        entry = user_entry(env, name)
+        present = entry is not None
+        source = 'from the file' if key in configured else 'default'
+        made = made_by_dosplex(state, key, name)
+        owned = history.get(name)
+        if not made and key in ('player3', 'player4') and entry is not None and owned and \
+                (owned.get('uid'), owned.get('gid'), owned.get('home')) == (entry.uid, entry.gid, entry.home):
+            made = True         # an account an earlier install kept: the next start adopts it as DosPlex's (adoption_origin)
+        lines.append('  %-8s %-34s %-16s %s, %s' % (key, SEAT_TITLES[key], name, 'exists' if present else 'does not exist yet',
+                     'created by DosPlex' if made else 'not created by DosPlex'))
+        lines[-1] += ' (%s)' % source
+    return lines
+
+
+def rewrite_players_conf(text, changes):
+    """The file's text with `changes` applied: the lines of the keys that change are replaced in place, the other lines
+    (comments included) stay, and keys the file did not have are added at the end."""
+    out, done = [], set()
+    for raw in text.splitlines():
+        key = raw.split('#', 1)[0].partition('=')[0].strip()
+        if key in changes and '=' in raw.split('#', 1)[0]:
+            comment = '  #' + raw.split('#', 1)[1] if '#' in raw else ''
+            out.append('%s = %s%s' % (key, changes[key], comment))
+            done.add(key)
+        else:
+            out.append(raw)
+    if not out:
+        out.append('# DosPlex accounts, in seat order. A missing key means its default.')
+    out += ['%s = %s' % (key, value) for key, value in changes.items() if key not in done]
+    return '\n'.join(out) + '\n'
+
+
+def players_set(env, words):
+    changes = {}
+    for word in words:
+        key, equals, value = word.partition('=')
+        if not equals or key not in PLAYER_KEYS:
+            raise UsageError('set takes key=name pairs; the keys are %s' % ', '.join(PLAYER_KEYS))
+        if key in changes:
+            raise UsageError('%s is given twice' % key)
+        if not UNIX_NAME_RE.fullmatch(value):
+            raise UsageError('%r is not a plain Unix account name (lowercase letters, digits, _ and -)' % value)
+        changes[key] = value
+    if not changes:
+        raise UsageError('give at least one key=name pair, for example: dosplex players set player3=alice')
+    configured, _ = read_players_conf(env)
+    names = dict(zip(PLAYER_KEYS, player_accounts(env)))
+    names.update(changes)
+    if len(set(names.values())) != 4:
+        raise UsageError('the four accounts must be different: %s' % ', '.join('%s=%s' % kv for kv in names.items()))
+    state = read_state(env)
+    if state is not None and trial_status(env, state)['alive']:
+        raise RefusedError('DosPlex is running. Stop it first (sudo dosplex stop), then change the accounts.')
+    main = user_entry(env, names['main'])
+    if main is None or main.uid < MIN_UID:
+        raise RefusedError('the main account "%s" does not exist (or is not an ordinary account). DosPlex never '
+                           'creates Main: make it first. Nothing was changed.' % names['main'])
+    for key in PLAYER_KEYS[1:]:
+        entry = user_entry(env, names[key])
+        if entry is None:
+            continue
+        problems = []
+        if entry.uid < MIN_UID:
+            problems.append('its uid %d is below %d' % (entry.uid, MIN_UID))
+        if entry.uid == main.uid:
+            problems.append('it is the same account as Main')
+        blocking = sensitive_memberships(env, entry)
+        if blocking:
+            problems.append('it is in the %s group, which would void the isolation between players' % '/'.join(blocking))
+        if problems:
+            raise RefusedError('%s: the account %s cannot be used: %s. Nothing was changed.'
+                               % (key, names[key], '; '.join(problems)))
+    path = env.path(PLAYERS_CONF)
+    old = path.read_text(encoding='utf-8') if lexists(path) else ''
+    folder = path.parent
+    env.allow_write(folder)
+    folder.mkdir(mode=0o755, parents=True, exist_ok=True)
+    text = rewrite_players_conf(old, changes)
+    parse_players_conf(text, PLAYERS_CONF)            # what is written must read back
+    env.write_file(path, text.encode('utf-8'), 0o644)
+    for key, value in changes.items():
+        say('%s = %s' % (key, value))
+    if state is not None and any(state_name and state_name != names[key] for key, state_name in (
+            ('main', state.get('main_user')), ('guest', (state.get('guest') or {}).get('user')))):
+        say('This install was made for other Main or Guest accounts: DosPlex will not start until you run uninstall '
+            'and install again, or set them back.')
+    return 0
+
+
+def cmd_players(env, args):
+    env.require_root()
+    words = list(args.words)
+    if not words:
+        for line in players_report(env):
+            say(line)
+        return 0
+    if words[0] != 'set':
+        raise UsageError('players takes nothing, or: set key=name ...')
+    return players_set(env, words[1:])
+
+
 def cmd_stop(env, args):
     env.require_root()
     journal = Journal.open(env)
@@ -5794,7 +6626,7 @@ def cmd_stop(env, args):
     if read_state(env) is None:
         say('DosPlex is not installed.')
         return 0
-    created, proc = launch_worker(env, 'stop', {})
+    created, proc = launch_worker(env, 'stop', {'to_desktop': True} if getattr(args, 'to_desktop', False) else {})
     if created is None and proc.returncode == 0:
         say('DosPlex is not running.')
         return 0
@@ -5829,13 +6661,13 @@ def cmd_repair(env, args):
     return 0
 
 
-def confirm_remove_guest(env, home):
+def confirm_remove_guest(env, home, user='Guest'):
     path = str(env.path(home))
     if not env.interactive():
-        raise DosplexError('removing Guest asks you to type its path, so it needs a terminal. '
-                          'Run it in a terminal, not from a script.')
-    say("This permanently deletes Guest's home directory and everything in it,")
-    say("including Guest's Steam library and saves:")
+        raise DosplexError(('removing %s asks you to type its path, so it needs a terminal. '
+                           'Run it in a terminal, not from a script.') % user)
+    say("This permanently deletes %s's home directory and everything in it," % user)
+    say("including %s's Steam library and saves:" % user)
     say('    %s' % path)
     say('Type that path to confirm, or anything else to cancel:')
     reply = (sys.stdin.readline() if not sys.stdin.isatty() else input('> ')).strip()
@@ -5844,10 +6676,119 @@ def confirm_remove_guest(env, home):
     return home
 
 
+def library_give_back_counts(report):
+    """{account: number of stored games} from the store's status, or None when it cannot be read. Never raises."""
+    try:
+        counts = {}
+        stores = [report] + [d for d in report.get('disks') or [] if isinstance(d, dict) and d.get('present', True)]
+        for store in stores:
+            for _key, app in _entries(store.get('apps')):
+                who = str(app.get('shared_by') or '?') if isinstance(app, dict) else '?'
+                counts[who] = counts.get(who, 0) + 1
+        return counts
+    except Exception:
+        return None
+
+
+def library_absent_disks(report):
+    try:
+        return [str(disk.get('mount') or disk_name(disk.get('root', '?'))) for disk in report.get('disks') or []
+                if isinstance(disk, dict) and not disk.get('present')]
+    except Exception:
+        return []
+
+
+def library_status_report(env, state):
+    """The shared library's status as the store tool says it, or None when it cannot be read (the count and the disk
+    check are a courtesy; the slot itself refuses what cannot go back)."""
+    try:
+        return store_json(store_call(env, game_store_tool(env, state), 'status', '--root', env.path(state['game_store'])), 'status')
+    except DosplexError:
+        return None
+
+
+def refuse_absent_disks(report):
+    if report is not None:
+        away = library_absent_disks(report)
+        if away:
+            raise RefusedError('the shared game library has a disk that is not connected: %s. Games on it cannot go '
+                               'back to their account. Connect the disk and run uninstall again. Nothing was changed.'
+                               % ', '.join(away))
+
+
+def confirm_give_games_back(env, state, agreed):
+    """Uninstall with the shared game library on, before anything is changed: refuse while a listed disk is away, then
+    ask (unless --give-games-back answers in advance)."""
+    place = state['game_store']
+    report = library_status_report(env, state)
+    refuse_absent_disks(report)
+    if agreed:
+        return
+    if not env.interactive():
+        raise RefusedError('the shared game library is on (%s). To give every shared game back to its account and '
+                           'uninstall in one go, run: sudo dosplex uninstall --give-games-back' % place)
+    counts = library_give_back_counts(report) if report is not None else None
+    if counts:
+        parts = ['%d %s %s %s' % (n, 'game' if n == 1 else 'games', 'goes back to' if n == 1 else 'go back to', who)
+                 if i == 0 else '%d to %s' % (n, who) for i, (who, n) in enumerate(sorted(counts.items()))]
+        say('The shared game library is on. %s before DosPlex is removed.' % ' and '.join(parts))
+    else:
+        say('The shared game library is on. Every shared game goes back to its account before DosPlex is removed.')
+    say('DosPlex and Steam close for a moment while the games move. Close your games first.')
+    say('Give the games back and uninstall? Type yes to continue, anything else to cancel:')
+    reply = (sys.stdin.readline() if not sys.stdin.isatty() else input('> ')).strip()
+    if reply != 'yes':
+        raise DosplexError('Cancelled. Nothing was changed.')
+
+
+def read_reply():
+    return (sys.stdin.readline() if not sys.stdin.isatty() else input('> ')).strip()
+
+
+def account_names(accounts):
+    return [a['name'] for a in accounts]
+
+
+def ask_accounts_to_remove(accounts, intro, guest_foreign):
+    """The one account question of an uninstall. `accounts` is [{'name', 'user', 'home', 'guest': bool}] (Guest first).
+    Returns the accounts to remove; anything but an answer from the list cancels."""
+    names = account_names(accounts)
+    guest = [a for a in accounts if a['guest']]
+    extras = [a for a in accounts if not a['guest']]
+    say(intro)
+    if guest_foreign:
+        say('Guest was on this device before DosPlex, so DosPlex leaves it.')
+    say('Each has its own Steam library and saves in its home folder.' if len(accounts) > 1 else
+        'It has its own Steam library and saves in its home folder.')
+    options = [('Keep them all' if len(accounts) > 1 else 'Keep it', [])]
+    if guest and extras:
+        options.append(('Remove %s, keep Guest' % ' and '.join(account_names(extras)), extras))
+    options.append(('Remove them all' if len(accounts) > 1 else 'Remove it', accounts))
+    if len(accounts) > 1:
+        options.append(('Choose for each account', None))
+    for number, (label, _chosen) in enumerate(options, 1):
+        say('  %d  %s' % (number, label))
+    say('Type a number. Enter keeps %s:' % ('them all' if len(accounts) > 1 else 'it'))
+    reply = read_reply()
+    if reply == '':
+        return []
+    if not reply.isdigit() or not 1 <= int(reply) <= len(options):
+        raise DosplexError('Cancelled. Nothing was changed.')
+    chosen = options[int(reply) - 1][1]
+    if chosen is not None:
+        return list(chosen)
+    removing = []
+    for account in accounts:
+        say('Remove %s? Type yes to remove it, anything else keeps it:' % account['name'])
+        if read_reply() == 'yes':
+            removing.append(account)
+    return removing
+
+
 def cmd_uninstall(env, args):
     env.require_root()
-    if args.yes and not args.remove_guest:
-        raise UsageError('--yes only goes with --remove-guest')
+    if args.yes and not (args.remove_guest or args.remove_extra_accounts):
+        raise UsageError('--yes only goes with --remove-guest or --remove-extra-accounts')
     if args.yes and env.real:
         raise UsageError('--yes is for tests only: removing Guest always asks you to type its path')
     journal = Journal.open(env)
@@ -5856,32 +6797,85 @@ def cmd_uninstall(env, args):
             journal.require_clean()
         state = read_state(env)
         fact = guest_fact(journal, state)
+        extras = removable_extras(state, journal)
     finally:
         if journal is not None:
             journal.close()
-    if state is not None and state.get('game_store') and library_store_gone(env, state['game_store']):
-        # `library off`, then a start of DosPlex that gave the last game back: only the units and the entry are left.
-        with Journal.open(env, lock=True) as locked:
-            locked.require_clean()
-            finish_library_leave(env, locked, state['game_store'])
-        state = read_state(env)
+    state = settle_gone_library(env, state)
+    give_back = False
     if state is not None and state.get('game_store'):
-        raise RefusedError('the shared game library is on (%s). Turn it off first: sudo dosplex library off, restart '
-                           'the machine, then uninstall. (That gives every shared game back to its account first.)'
-                           % state['game_store'])
-    confirmed = None
+        give_back = True
+        confirm_give_games_back(env, state, args.give_games_back)
+    remove_guest = bool(args.remove_guest)
     if args.remove_guest:
         if not fact:
             raise DosplexError('There is no Guest that DosPlex created or adopted, so --remove-guest has nothing to remove.')
         if fact.get('origin') == 'adopted-foreign':
             raise DosplexError('Guest was already on this device before DosPlex (DosPlex adopted it), so DosPlex will '
                               'not remove it. Remove the account yourself if you want it gone.')
-        confirmed = fact['home'] if args.yes else confirm_remove_guest(env, fact['home'])
-    if state is None and not (args.remove_guest and fact):
-        say('DosPlex is not installed.')
+    if args.remove_extra_accounts and not args.remove_guest and not extras:
+        raise DosplexError('There is no extra account that DosPlex created, so --remove-extra-accounts has nothing to remove.')
+    removing_extras = list(extras) if (args.remove_guest or args.remove_extra_accounts) else []
+    asked = not (args.remove_guest or args.remove_extra_accounts)
+    if asked:
+        guest_ok = bool(fact) and fact.get('origin') != 'adopted-foreign'
+        accounts = ([{'name': 'Guest', 'user': fact.get('user') or GUEST_USER, 'home': fact['home'], 'guest': True}]
+                    if guest_ok else []) + [{'name': a['user'], 'user': a['user'], 'home': a['home'], 'guest': False}
+                                            for a in extras]
+        if state is None:
+            say('DosPlex is not installed.')
+        if accounts and env.interactive():
+            names = ', '.join(account_names(accounts))
+            if state is not None:
+                intro = ('DosPlex made these accounts on this device: %s.' % names if len(accounts) > 1 else
+                         'DosPlex made the %s account on this device.' % names)
+            else:
+                intro = ('These accounts that DosPlex made are still on this device: %s.' % names if len(accounts) > 1 else
+                         'The %s account that DosPlex made is still on this device.' % names)
+            foreign = bool(fact) and not guest_ok and bool(extras)
+            going = ask_accounts_to_remove(accounts, intro, foreign)
+            remove_guest = any(a['guest'] for a in going)
+            removing_extras = [a for a in extras if a['user'] in {g['user'] for g in going if not g['guest']}]
+    if state is None and not (remove_guest or removing_extras):
+        if not asked:
+            raise DosplexError('DosPlex is not installed, and there is no account to remove.')
         return 0
+    def confirm(home, user=None):
+        if args.yes:
+            return home
+        return confirm_remove_guest(env, home, user) if user else confirm_remove_guest(env, home)
+    return run_uninstall(env, give_back=give_back, remove_guest=remove_guest, fact=fact,
+                         removing_extras=removing_extras, confirm=confirm)
+
+
+def settle_gone_library(env, state):
+    """`library off`, then a start of DosPlex that gave the last game back: only the units and the entry are left. Finish
+    that, and return the state after it."""
+    if state is not None and state.get('game_store') and library_store_gone(env, state['game_store']):
+        with Journal.open(env, lock=True) as locked:
+            locked.require_clean()
+            finish_library_leave(env, locked, state['game_store'])
+        state = read_state(env)
+    return state
+
+
+def run_uninstall(env, *, give_back, remove_guest, fact, removing_extras, confirm):
+    """The part of an uninstall that both the terminal command and the setup interface share, once the answers are in:
+    confirm the homes that go (`confirm(home, user=None)` returns the confirmed home), start the uninstall worker and
+    show what it did."""
+    confirmed = None
+    if remove_guest:
+        confirmed = confirm(fact['home'])
+    quad_confirmed = {}
+    for account in removing_extras:
+        quad_confirmed[account['user']] = confirm(account['home'], account['user'])
     say('Uninstalling DosPlex.')
-    created, proc = launch_worker(env, 'uninstall', {'remove_guest': bool(args.remove_guest), 'confirmed_home': confirmed})
+    options = {'remove_guest': remove_guest, 'confirmed_home': confirmed}
+    if give_back:
+        options['give_games_back'] = True
+    if quad_confirmed:
+        options['quad_confirmed'] = quad_confirmed
+    created, proc = launch_worker(env, 'uninstall', options)
     return finish_worker(env, 'uninstall', created, proc)
 
 
@@ -5913,6 +6907,16 @@ def load_installable(args):
     return verified, (program_bytes, signed)
 
 
+def load_verified(args):
+    """`load_installable` and the check that the release has what an install needs. What `install` and the setup
+    interface verify a source with. Returns (Verified, release or None)."""
+    verified, release = load_installable(args)
+    missing = missing_required(verified.manifest)
+    if missing:
+        raise VerifyError(missing_message(missing) + ' Nothing was changed.')
+    return verified, release
+
+
 def say_verified(verified, release):
     manifest = verified.manifest
     if release is None:
@@ -5931,6 +6935,7 @@ def cmd_install(env, args):
     program = own_path()
     if program is None or not program.is_file():
         raise DosplexError('cannot find the dosplex program file to install')
+    resolve_main_user(env, args)
     hids = requested_hids(env, args.main_hid, args.guest_hid)
     # The state and journal directories first: if they are not root's, nothing else is worth doing.
     reader = Journal.open(env)
@@ -5938,18 +6943,16 @@ def cmd_install(env, args):
     try:
         if reader is not None:
             reader.require_clean()
-        read_state(env)
-        verified, release = load_installable(args)
+        had_state = read_state(env) is not None
+        verified, release = load_verified(args)
         manifest = verified.manifest
-        missing = missing_required(manifest)
-        if missing:
-            raise VerifyError(missing_message(missing) + ' Nothing was changed.')
         say_verified(verified, release)
         report = preflight(env, manifest, op='install', user=args.main_user, hids=hids,
                            sample_seconds=args.sample_seconds, need_bytes=verified.total_bytes())
         say(report.short_text())
         report.enforce(args.allow_untested)
         legacy = inspect_legacy(env)
+        had_state = had_state or legacy is not None
         plan = plan_install(env, reader, verified, args, report, program, release,
                             inherited=legacy['inherit'] if legacy else None)
     finally:
@@ -5961,7 +6964,7 @@ def cmd_install(env, args):
             'exactly %s, one journaled step each:'
             % (', '.join(strip), 's' if len(strip) > 1 else '', 'these memberships' if len(strip) > 1 else 'this membership'))
         for group in strip:
-            say('    gpasswd -d %s %s' % (GUEST_USER, group))
+            say('    gpasswd -d %s %s' % (plan['guest']['user'], group))
         say('Uninstall puts them back unless it removes Guest.')
     if legacy:
         say('Found an install under the old name, DuplOS%s. It is replaced: DosPlex takes over its settings and data, '
@@ -5975,6 +6978,8 @@ def cmd_install(env, args):
     ensure_library_units(env)
     ensure_autostart_unit(env)
     ensure_entry(env)
+    if not had_state and not args.no_library:
+        ensure_library_on_at_first_install(env)
     if legacy:
         record_migration(env, legacy, finish_legacy(env, legacy))
     started = False
@@ -5993,6 +6998,17 @@ def cmd_install(env, args):
     if not started:
         say_how_to_start(env)
     return 0
+
+
+def ensure_library_on_at_first_install(env):
+    """After the first install: turn the shared game library on. A problem is said, never fatal."""
+    try:
+        turn_library_on(env, check_store_place(GAME_STORE_ROOT))
+    except (DosplexError, OSError) as error:
+        say('The shared game library could not be turned on: %s. Try: sudo %s library on' % (error, env.opt / 'bin' / 'dosplex'))
+        return
+    say('The shared game library is on: games installed by one player show up for the other at the next start of '
+        'DosPlex. Turn it off with: sudo %s library off' % (env.opt / 'bin' / 'dosplex'))
 
 
 def say_how_to_start(env):
@@ -6040,7 +7056,7 @@ def cmd_worker(env, args):
             state = read_state(env)
             if state is None:
                 raise DosplexError('DosPlex is not installed')
-            return Session(env, journal, state).stop()
+            return Session(env, journal, state).stop(to_desktop=options.get('to_desktop') is True)
     if args.op == 'uninstall':
         return worker_uninstall(env, options)
     if args.op == 'repair':
@@ -6494,6 +7510,17 @@ def check_store_place(text):
 def library_on(env, args):
     env.require_root()
     place = check_store_place(args.root or GAME_STORE_ROOT)
+    turn_library_on(env, place)
+    say('The shared game library is on (%s).' % place)
+    say('Games are shared automatically: new and updated games are checked in the background, the first check starts '
+        'in a few minutes, and they reach both accounts at the next start of DosPlex or restart of the machine.')
+    say('To do it right away: sudo dosplex library share --all')
+    return 0
+
+
+def turn_library_on(env, place):
+    """Turn the shared game library on at `place` (already checked), as one journaled operation of its own. Used by
+    `library on` and by a first install; what is said afterwards is up to the caller."""
     journal = Journal.open(env, lock=True)
     if journal is None:
         raise NotInstalled('DosPlex is not installed. Run: sudo dosplex install BUNDLE --manifest SHA256')
@@ -6505,11 +7532,6 @@ def library_on(env, args):
             state = library_state(env)
         if state.get('game_store'):
             raise RefusedError('the shared game library is already on (%s)' % state['game_store'])
-        if not getattr(args, 'experimental', False):
-            # ADR-026: the shared game library stays in the program, off, and is turned on knowingly.
-            raise RefusedError('the shared game library is experimental in this release: it moves installed games '
-                               'into one store that both accounts play from. To turn it on: sudo dosplex library on '
-                               '--experimental')
         check_current(env, state)
         tool = game_store_tool(env, state)
         if not tool.is_file():
@@ -6521,7 +7543,8 @@ def library_on(env, args):
         tx = journal.begin('library', action='on', place=place)
         plan = [
             {'step': 'store', 'data': {'tool': str(tool), 'place': place, 'main_user': state['main_user'],
-                                       'guest_user': GUEST_USER, 'created': created}},
+                                       'guest_user': (state.get('guest') or {}).get('user') or GUEST_USER,
+                                       'created': created}},
             {'step': 'unit', 'data': boot},
             {'step': 'auto', 'data': auto},
             {'step': 'state', 'data': {'place': place, 'previous_state': state}},
@@ -6533,11 +7556,6 @@ def library_on(env, args):
         except BaseException as error:
             abort(env, tx, LIBRARY_UNDO, error, 'library on')
             raise
-    say('The shared game library is on (%s).' % place)
-    say('Games are shared automatically: new and updated games are checked in the background, the first check starts '
-        'in a few minutes, and they reach both accounts at the next start of DosPlex or restart of the machine.')
-    say('To do it right away: sudo dosplex library share --all')
-    return 0
 
 
 def library_slot_summary(report):
@@ -7179,8 +8197,10 @@ CONTROL_CODES = {'ok': 0, 'accepted': 0, 'failed': 1, 'bad-request': 2, 'refused
                  'interrupted': 4, 'busy': 5, 'already-running': 6, 'not-running': 7, 'timeout': 8,
                  'not-found': 9, 'permission-denied': 10, 'unavailable': 11}
 CONTROL_SUCCESS = ('ok', 'accepted')
-LAYOUT_NUMBERS = {'single': 1, 'vertical': 2, 'horizontal': 3, 'guest': 4}
-ASSIGN_TARGETS = ('main', 'guest', 'unassigned')
+# quad, player3 and player4 (QuadPlex, experimental) are the layouts of a --quadplex start: the four quadrants, and
+# player 3 or player 4 with the whole screen. The compositor refuses them without QuadPlex, and the others with it.
+LAYOUT_NUMBERS = {'single': 1, 'vertical': 2, 'horizontal': 3, 'guest': 4, 'quad': 5, 'player3': 6, 'player4': 7}
+ASSIGN_TARGETS = ('main', 'guest', 'player3', 'player4', 'unassigned')
 OPERATION_ID_RE = re.compile(r'[0-9a-f]{32}')
 CONTROLLER_ID_RE = re.compile(r'[0-9a-f]{32}')
 OPERATIONS = 'operations'
@@ -7484,6 +8504,38 @@ def operation_view(env, record):
             'steps': steps, 'notes': notes}
 
 
+ALREADY_STARTING = 'DosPlex is already starting.'
+
+
+def journal_start_running(env):
+    """True when the journal is held by a `start` (its transaction is open and its lock is taken)."""
+    journal = Journal.open(env)
+    if journal is None:
+        return False
+    with journal:
+        open_ones = [tx for tx in journal.transactions() if not tx.ended]
+    return len(open_ones) == 1 and open_ones[0].op == 'start'
+
+
+def start_in_progress(env):
+    """True when the operation that keeps DosPlex busy is a start, so a second start has nothing to add."""
+    ops = Operations.open(env, create=False)
+    if ops is not None:
+        try:
+            active = active_operations(env, ops)
+        finally:
+            ops.close()
+        if active:
+            return all(record['action'] == 'start' for record in active)
+    try:
+        probe = Journal.open(env, lock=True)
+    except BusyError:
+        return journal_start_running(env)
+    if probe is not None:
+        probe.close()
+    return False
+
+
 def active_operations(env, ops):
     found = []
     for name in ops.names():
@@ -7505,9 +8557,18 @@ def begin_operation(env, action, plan):
         with ops.lock():
             busy = active_operations(env, ops)
             if busy:
+                if action == 'start' and all(record['action'] == 'start' for record in busy):
+                    # A second press of the launcher: the start that runs is what it asked for, so the answer
+                    # is the one the launcher shows without an error window.
+                    raise ControlError('already-running', ALREADY_STARTING, {'operation': operation_view(env, busy[0])})
                 raise ControlError('busy', 'Another operation is running (%s %s).' % (busy[0]['action'], busy[0]['id']),
                                    {'operation': operation_view(env, busy[0])})
-            probe = Journal.open(env, lock=True)       # a command line `dosplex start` holds the journal
+            try:
+                probe = Journal.open(env, lock=True)       # a command line `dosplex start` holds the journal
+            except BusyError:
+                if action == 'start' and journal_start_running(env):
+                    raise ControlError('already-running', ALREADY_STARTING, {}) from None
+                raise
             if probe is not None:
                 probe.close()
             options = plan()
@@ -7574,7 +8635,7 @@ def cmd_control_op(env, args):
                 if record['action'] == 'start':
                     session.start(record['options'])
                 else:
-                    session.stop()
+                    session.stop(to_desktop=(record.get('options') or {}).get('to_desktop') is True)
         except DosplexError as error:
             code, message = error.error_code, str(error)
         except Exception as error:
@@ -7672,7 +8733,7 @@ def control_start(env):
     return begin_operation(env, 'start', plan)
 
 
-def control_stop(env):
+def control_stop(env, to_desktop=False):
     env.require_root()
 
     def plan():
@@ -7685,7 +8746,7 @@ def control_stop(env):
         leftover = bool(display and display.get('phase') not in (None, 'restored'))
         if session.trial_alive() is None and not state.get('trial') and not leftover:
             raise ControlError('not-running', 'DosPlex is not running.')
-        return {}
+        return {'to_desktop': True} if to_desktop else {}
     return begin_operation(env, 'stop', plan)
 
 
@@ -7967,13 +9028,20 @@ def parse_control(words):
             raise ControlError('bad-request', '%s takes %s.' % (action, what))
         return rest
 
-    if action in ('status', 'start', 'stop', 'devices'):
+    if action == 'stop':
+        if rest in (['--help'], ['-h']):
+            raise ControlError('ok', 'dosplex control stop [--to-desktop]: stop DosPlex and give Steam back. '
+                               '--to-desktop: then switch SteamOS to Desktop mode.')
+        if rest not in ([], ['--to-desktop']):
+            raise ControlError('bad-request', 'stop takes no arguments, or --to-desktop.')
+        return action, ({'to_desktop': True} if rest else {})
+    if action in ('status', 'start', 'devices'):
         positional(0, 'no arguments')
         return action, {}
     if action == 'layout':
-        (layout,) = positional(1, 'one argument: vertical, horizontal, single or guest')
+        (layout,) = positional(1, 'one argument: vertical, horizontal, single or guest (QuadPlex: quad, single, guest, player3 or player4)')
         if layout not in LAYOUT_NUMBERS:
-            raise ControlError('bad-request', 'Unknown layout %s. Use vertical, horizontal, single or guest.' % shown(layout))
+            raise ControlError('bad-request', 'Unknown layout %s. Use vertical, horizontal, single or guest (QuadPlex: quad, single, guest, player3 or player4).' % shown(layout))
         return action, {'layout': layout}
     if action == 'brightness':
         (percent,) = positional(1, 'one argument: a percentage from 0 to 100')
@@ -7981,11 +9049,11 @@ def parse_control(words):
             raise ControlError('bad-request', '%s is not a percentage from 0 to 100.' % shown(percent))
         return action, {'percent': int(percent)}
     if action == 'assign':
-        controller, target = positional(2, 'two arguments: a controller id and main, guest or unassigned')
+        controller, target = positional(2, 'two arguments: a controller id and main, guest, player3, player4 or unassigned')
         if not CONTROLLER_ID_RE.fullmatch(controller):
             raise ControlError('bad-request', '%s is not a controller id (32 lowercase hex digits).' % shown(controller))
         if target not in ASSIGN_TARGETS:
-            raise ControlError('bad-request', 'Unknown target %s. Use main, guest or unassigned.' % shown(target))
+            raise ControlError('bad-request', 'Unknown target %s. Use main, guest, player3, player4 or unassigned.' % shown(target))
         return action, {'controller': controller, 'target': target}
     if action == 'forget':
         (controller,) = positional(1, 'one argument: a controller id')
@@ -8058,6 +9126,527 @@ def run_control(sysroot, words):
 
 
 # ---------------------------------------------------------------------------------------------------
+# setup-backend: the engine behind the visual installer (the setup interface)
+#
+# One root process that the window keeps for its whole session: one JSON request per line in, one JSON answer per
+# line out. It takes no decision of its own. `describe` verifies a source and reads the preflight report the way
+# `install` does; `install` runs cmd_install and then the autostart change, and says what the terminal would have said.
+# ---------------------------------------------------------------------------------------------------
+
+SETUP_PROTOCOL = 1
+SETUP_PROGRESS_SECONDS = 0.5
+SETUP_STEP_TEXT = {
+    'defaults': 'Reading your settings',
+    'stage': 'Copying the release files',
+    'release': 'Installing the release',
+    'guest-group': 'Adjusting the Guest account',
+    'guest': 'Creating the Guest account',
+    'current': 'Switching to the new release',
+    'cli': 'Installing the dosplex program',
+    'state': 'Saving what was installed',
+    'prune': 'Removing the release before the previous one',
+}
+SETUP_FIRST_STEPS = ('defaults', 'stage')       # run before the plan is committed
+SETUP_SMALLEST_PLAN = 5                         # release, guest, current, state, prune
+SETUP_CHECK_LABELS = {
+    'root': 'Administrator rights', 'main-user': 'Main account', 'tools': 'Required tools', 'devices': 'Input devices',
+    'display': 'Display', 'space': 'Disk space', 'controllers': 'Controllers', 'controller-input': 'Controller input',
+    'trial': 'Running DosPlex', 'legacy': 'Older installer', 'receivers': 'Controller receivers',
+    'player-home': 'Home folder',
+}
+SETUP_LEVELS = {'ok': 'ok', 'info': 'ok', 'warn': 'warning', 'fail': 'problem', 'untested': 'warning',
+                'unknown': 'warning'}
+# What `install` says that is no use after the fact: the person sees the checks in `describe` and the result in the
+# answer. Everything else it says is kept as a note.
+SETUP_DROPPED_SAYINGS = ('Verified ', 'Precheck:', 'Installed DosPlex ')
+SETUP_DECK_PRODUCTS = {'Jupiter': 'Steam Deck', 'Galileo': 'Steam Deck OLED', 'Fremont': 'Steam Machine'}
+
+
+SETUP_UNINSTALL_TEXT = {
+    'remove-autostart': 'Turning off the start at boot',
+    'remove-entry': 'Removing DosPlex from the menus',
+    'stop-session': 'Stopping DosPlex',
+    'remove-cli': 'Removing the program files',
+    'remove-current': 'Removing the program files',
+    'remove-release': 'Removing the program files',
+    'remove-opt': 'Removing the program files',
+}
+SETUP_UNINSTALL_DROPPED = ('Uninstalling DosPlex.',)
+
+
+def setup_uninstall_text(item):
+    """A sentence for one step of an uninstall plan."""
+    base = item['step'].split(':', 1)[0]
+    if base in ('guest', 'quad-account'):
+        data = item.get('data') or {}
+        name = data.get('user') or GUEST_USER
+        return '%s the account %s' % ('Removing' if data.get('action') == 'remove' else 'Keeping', name)
+    return SETUP_UNINSTALL_TEXT.get(base, 'Working…')
+
+
+class SayingCatcher:
+    """Stands in for standard output while a reused function runs. print() writes the text and then a newline in two
+    calls; one text is one saying, even when it has line breaks inside."""
+    encoding = 'utf-8'
+
+    def __init__(self):
+        self.sayings = []
+
+    def write(self, text):
+        if text.strip():
+            self.sayings.append(text)
+        return len(text)
+
+    def flush(self):
+        pass
+
+    def isatty(self):
+        return False
+
+
+def setup_notes(sayings, dropped=SETUP_DROPPED_SAYINGS):
+    """The notes for the person: what the terminal command said that still matters. A saying that only reports the
+    verification, the precheck or the version that was installed is dropped. A saying that starts with a space goes with
+    the one before it ("You can start DosPlex:" and its list)."""
+    notes = []
+    for saying in sayings:
+        text = saying.rstrip()
+        if text.startswith(dropped):
+            continue
+        if text[:1].isspace() and notes:
+            notes[-1] += '\n' + text
+        else:
+            notes.append(text)
+    return notes
+
+
+def setup_check_text(check):
+    detail = check.detail[:1].upper() + check.detail[1:]
+    label = SETUP_CHECK_LABELS.get(check.name)
+    return '%s: %s' % (label, check.detail) if label else detail
+
+
+def setup_checks(report):
+    return [{'id': c.name, 'level': SETUP_LEVELS[c.status], 'text': setup_check_text(c)} for c in report.checks]
+
+
+def setup_untested(report):
+    """None, or the words that ask the person for their word: which versions are not in the tested set."""
+    found = report.untested()
+    if not found:
+        return None
+    details = '; '.join(c.detail[:1].upper() + c.detail[1:] for c in found)
+    return {'text': 'DosPlex was not tested with every version on this device. %s. It may still work, but nobody has '
+                    'checked it on these versions.' % details}
+
+
+def setup_device(env):
+    osr = read_os_release(env)
+    system = ' '.join(x for x in (osr.get('NAME'), osr.get('VERSION_ID')) if x) if osr.get('NAME') and osr.get('VERSION_ID') \
+        else (osr.get('PRETTY_NAME') or osr.get('NAME') or '')
+    try:
+        product = env.path('/sys/class/dmi/id/product_name').read_text().strip()
+    except OSError:
+        product = ''
+    name = SETUP_DECK_PRODUCTS.get(product, product)
+    if not name and builtin_deck(env):
+        name = 'Steam Deck'
+    return {'name': name, 'os': system}
+
+
+def setup_installed(env):
+    """The `installed` object of describe and of a finished install: None when DosPlex is not installed."""
+    info = collect_status(env)
+    if not info.get('installed'):
+        return None
+    return {'version': info['version'], 'running': bool((info.get('trial') or {}).get('alive')),
+            'library': bool(info.get('game_store')), 'autostart': bool(info.get('autostart'))}
+
+
+def setup_uninstall_facts(env):
+    """What an uninstall would meet, read only: (state, Guest's fact or None, the accounts DosPlex may remove as
+    [{'user', 'label', 'home', 'extra', 'uid'?}], the extras as removable_extras gives them)."""
+    journal = Journal.open(env)
+    try:
+        if journal is not None:
+            journal.require_clean()
+        state = read_state(env)
+        fact = guest_fact(journal, state)
+        extras = removable_extras(state, journal)
+    finally:
+        if journal is not None:
+            journal.close()
+    accounts = []
+    if fact and fact.get('origin') != 'adopted-foreign':
+        accounts.append({'user': fact.get('user') or GUEST_USER, 'label': 'Guest', 'home': fact['home'], 'extra': False})
+    accounts += [{'user': a['user'], 'label': a['user'], 'home': a['home'], 'extra': True} for a in extras]
+    return state, fact, accounts, extras
+
+
+def setup_uninstall_view(env):
+    """The `uninstall` object of describe: None when there is nothing to uninstall. Changes nothing: a library that has
+    already left is only reported as off (an uninstall finishes that leave)."""
+    try:
+        state, fact, accounts, _extras = setup_uninstall_facts(env)
+    except NeedsRepair:
+        return None
+    if state is None and not accounts:
+        return None
+    library = None
+    if state is not None and state.get('game_store') and not library_store_gone(env, state['game_store']):
+        report = library_status_report(env, state)
+        library = {'games': (library_give_back_counts(report) or {}) if report is not None else {},
+                   'absent_disks': library_absent_disks(report) if report is not None else []}
+    return {'library': library, 'accounts': accounts,
+            'foreign_guest': bool(fact) and fact.get('origin') == 'adopted-foreign',
+            'kept_accounts_only': state is None and bool(accounts)}
+
+
+def setup_install_args(env, source):
+    """The arguments `install` would have been given for this source. Built through the parser, so that the defaults
+    are the ones the terminal command has; the paths are set as values, never parsed from text."""
+    args = build_parser().parse_args(['--sysroot', str(env.sysroot), 'install', '--no-start'])
+    if not isinstance(source, dict):
+        raise UsageError('Name a release file, or a bundle folder with its manifest digest.')
+    if source.get('release'):
+        if not isinstance(source['release'], str) or not isinstance(source.get('signature') or '', str):
+            raise UsageError('The release and its signature have to be file names.')
+        args.release = Path(source['release'])
+        args.signature = Path(source['signature']) if source.get('signature') else None
+    elif source.get('bundle'):
+        if not isinstance(source['bundle'], str) or not isinstance(source.get('manifest') or '', str):
+            raise UsageError('The bundle has to be a folder name and its manifest digest a text.')
+        args.bundle = Path(source['bundle'])
+        args.manifest = source.get('manifest') or ''
+    else:
+        raise UsageError('Name a release file, or a bundle folder with its manifest digest.')
+    return args
+
+
+class SetupProgress:
+    """Writes progress lines for the install that runs in the main thread, from its open transaction in the journal.
+    It reads without the journal's lock (the install holds it). Whatever goes wrong here, the install goes on."""
+
+    def __init__(self, backend, before, op='install', give_back=False, planned=None):
+        self.backend, self.before, self.last = backend, before, None
+        self.op, self.give_back, self.planned = op, give_back, planned      # for an uninstall: the steps its plan will have
+        self.stopping = threading.Event()
+        self.thread = threading.Thread(target=self.loop, daemon=True)
+
+    def start(self):
+        self.thread.start()
+
+    def stop(self):
+        self.stopping.set()
+        self.thread.join()
+        self.poll()                 # the last state, before the final answer
+
+    def loop(self):
+        while True:
+            self.poll()
+            if self.stopping.wait(SETUP_PROGRESS_SECONDS):
+                return
+
+    def transaction(self):
+        journal = Journal.open(self.backend.env)
+        if journal is None:
+            return None
+        with journal:
+            names = [n for n in journal.names() if n not in self.before and TX_RE.fullmatch(n).group(2) == self.op]
+            return journal.load(names[-1]) if names else None
+
+    def poll(self):
+        try:
+            tx = self.transaction()
+            line = self.line(tx) if self.op == 'install' else self.uninstall_line(tx)
+            if line is not None and line != self.last:
+                self.last = line
+                self.backend.send({'progress': line})
+        except Exception:           # no progress is better than a failed install
+            pass
+
+    def uninstall_line(self, tx):
+        """The progress of an uninstall. With the shared game library on, giving the games back is the first step and
+        runs before the uninstall's own transaction exists."""
+        first = 1 if self.give_back else 0
+        if tx is None:
+            return {'done': 0, 'of': first + (self.planned or 1),
+                    'text': 'Giving the shared games back' if self.give_back else 'Stopping DosPlex'}
+        items = tx.plan
+        total = first + len(items)
+        statuses = tx.steps()
+        finished = [i for i in items if statuses.get(i['step'], {}).get('status') in ('done', 'skipped')]
+        if tx.ended and tx.outcome == 'complete':
+            return {'done': total, 'of': total, 'text': 'Finishing up'}
+        if tx.ended:
+            return {'done': first + len(finished), 'of': total, 'text': 'Undoing the changes'}
+        pending = [i for i in items if i not in finished]
+        return {'done': first + len(finished), 'of': total,
+                'text': setup_uninstall_text(pending[0]) if pending else 'Finishing up'}
+
+    @staticmethod
+    def line(tx):
+        if tx is None:
+            return {'done': 0, 'of': len(SETUP_FIRST_STEPS) + SETUP_SMALLEST_PLAN, 'text': 'Checking the files'}
+        planned = [item['step'] for item in tx.plan]
+        names = list(SETUP_FIRST_STEPS) + planned
+        total = len(names) if tx.committed else len(SETUP_FIRST_STEPS) + max(SETUP_SMALLEST_PLAN, len(planned))
+        statuses = tx.steps()
+        finished = [n for n in names if statuses.get(n, {}).get('status') in ('done', 'skipped')]
+        if tx.ended and tx.outcome == 'complete':
+            return {'done': total, 'of': total, 'text': 'Finishing up'}
+        if tx.ended:
+            return {'done': len(finished), 'of': total, 'text': 'Undoing the changes'}
+        pending = [n for n in names if n not in finished]
+        text = SETUP_STEP_TEXT.get(pending[0].split(':', 1)[0], 'Working…') if pending else 'Finishing up'
+        return {'done': len(finished), 'of': total, 'text': text}
+
+
+class SetupBackend:
+    def __init__(self, sysroot, out):
+        self.sysroot, self.out, self.lock = sysroot, out, threading.Lock()
+        self.source = None          # what the last describe verified: {'args': ..., 'untested': ...}
+        self.env = None
+
+    def send(self, message):
+        with self.lock:
+            self.out.write(json.dumps(message, sort_keys=True) + '\n')
+            self.out.flush()
+
+    def fresh_env(self):
+        """A new Env for each request: what one operation allowed itself to write does not carry over to the next."""
+        self.env = Env(self.sysroot)
+        os.umask(0o022)
+        installed = self.env.opt / 'bin' / 'dosplex'
+        PROGRAM['name'] = str(installed) if installed.is_file() else 'dosplex'
+        return self.env
+
+    # --- describe -------------------------------------------------------------------------------------
+    def describe(self, request):
+        self.source = None
+        env = self.fresh_env()
+        source = request.get('source')
+        state = read_state(env)
+        args = verified = release = report = None
+        extra, legacy = [], None
+        if source is not None:
+            args = setup_install_args(env, source)
+            check_install_source(args)
+            verified, release = load_verified(args)
+        user = resolve_main_user(env, args or argparse.Namespace(main_user=None))
+        manifest = verified.manifest if verified is not None else None
+        report = preflight(env, manifest, op='install' if verified is not None else 'check', user=user, hids=None,
+                           sample_seconds=0, need_bytes=verified.total_bytes() if verified is not None else 0)
+        reader = None
+        try:
+            reader = Journal.open(env)
+            if reader is not None:
+                reader.require_clean()
+            legacy = inspect_legacy(env)
+            if verified is not None:
+                program = own_path()
+                if program is None or not program.is_file():
+                    raise DosplexError('cannot find the dosplex program file to install')
+                plan_install(env, reader, verified, args, report, program, release,
+                             inherited=legacy['inherit'] if legacy else None)
+        except DosplexError as error:
+            extra.append({'id': 'install', 'level': 'problem', 'text': hint(str(error))})
+        finally:
+            if reader is not None:
+                reader.close()
+        checks = setup_checks(report) + extra
+        untested = setup_untested(report)
+        keeps = state is not None or legacy is not None
+        installed = setup_installed(env)
+        if verified is None:
+            action = None
+        elif state is None:
+            action = 'install'
+        else:
+            action = 'reinstall' if state['version'] == manifest.version else 'update'
+        can_install = verified is not None and not report.failures() and not extra
+        if verified is not None:
+            self.source = {'args': args, 'untested': untested}
+        return {'ok': True, 'describe': {
+            'device': setup_device(env), 'installed': installed,
+            'source': None if verified is None else {'version': manifest.version,
+                                                     'approved_by': 'signature' if release is not None else 'manifest'},
+            'action': action, 'checks': checks, 'can_install': can_install, 'untested': untested,
+            'options': {'library': {'available': not keeps, 'value': True if not keeps else bool((state or {}).get('game_store'))},
+                        'autostart': {'available': True, 'value': bool((state or {}).get('autostart'))}},
+            'uninstall': setup_uninstall_view(env)}}
+
+    # --- install --------------------------------------------------------------------------------------
+    def install(self, request):
+        if self.source is None:
+            raise DosplexError('Choose what to install first.')
+        options = request.get('options') or {}
+        if not isinstance(options, dict):
+            raise UsageError('The options have to be an object.')
+        allow_untested = options.get('allow_untested') is True
+        if self.source['untested'] and not allow_untested:
+            raise RefusedError('%s Nothing was changed. Say that you want to go on, then try again.'
+                               % self.source['untested']['text'])
+        env = self.fresh_env()
+        args = copy.copy(self.source['args'])
+        args.allow_untested = allow_untested
+        args.no_library = options.get('library') is False       # only a first install reads it
+        before = set()
+        journal = Journal.open(env)
+        if journal is not None:
+            with journal:
+                before = set(journal.names())
+        catcher, notes, failure = SayingCatcher(), [], None
+        progress = SetupProgress(self, before)
+        progress.start()
+        try:
+            with contextlib.redirect_stdout(catcher):
+                cmd_install(env, args)
+                self.change_autostart(env, options)
+            notes = setup_notes(catcher.sayings)
+        except DosplexError as error:
+            failure = hint(str(error))
+        except Exception as error:
+            failure = hint(plain_error(error)) if isinstance(error, subprocess.TimeoutExpired) else \
+                'unexpected %s: %s' % (type(error).__name__, hint(str(error)))
+        finally:
+            progress.stop()
+        if failure is not None:
+            return {'ok': False, 'error': failure, 'notes': setup_notes(catcher.sayings)}
+        return {'ok': True, 'result': {'notes': notes, 'installed': setup_installed(env)}}
+
+    # --- uninstall ------------------------------------------------------------------------------------
+    def uninstall(self, request):
+        options = request.get('options') or {}
+        if not isinstance(options, dict):
+            raise UsageError('The options have to be an object. Nothing was changed.')
+        names = options.get('remove_accounts', [])
+        if not isinstance(names, list) or not all(isinstance(n, str) for n in names):
+            raise UsageError('remove_accounts has to be a list of account names. Nothing was changed.')
+        env = self.fresh_env()
+        state, fact, accounts, extras = setup_uninstall_facts(env)
+        known = {a['user'] for a in accounts}
+        for name in names:
+            if name not in known:
+                raise RefusedError('%s is not an account that DosPlex may remove. Nothing was changed.' % name)
+        if state is None and not accounts:
+            raise DosplexError('DosPlex is not installed, and there is no account to remove. Nothing was changed.')
+        state = settle_gone_library(env, state)
+        give_back = False
+        if state is not None and state.get('game_store'):
+            give_back = True
+            refuse_absent_disks(library_status_report(env, state))
+            if options.get('give_games_back') is not True:
+                raise RefusedError('The shared game library is on. Every shared game has to go back to its account '
+                                   'before DosPlex is removed. Agree to that and try again. Nothing was changed.')
+        guest_user = (fact.get('user') or GUEST_USER) if fact else None
+        remove_guest = bool(fact) and fact.get('origin') != 'adopted-foreign' and guest_user in names
+        removing_extras = [a for a in extras if a['user'] in names]
+        before = set()
+        journal = Journal.open(env)
+        if journal is not None:
+            with journal:
+                before = set(journal.names())
+        planned = len(build_uninstall_plan(
+            env, state, fact, remove_guest, fact['home'] if remove_guest else None,
+            {a['user']: a['home'] for a in removing_extras}, extras))
+        catcher, failure = SayingCatcher(), None
+        progress = SetupProgress(self, before, op='uninstall', give_back=give_back, planned=planned)
+        progress.start()
+        try:
+            with contextlib.redirect_stdout(catcher):
+                # the homes are confirmed with what DosPlex itself read: the person ticked the folders in the window
+                run_uninstall(env, give_back=give_back, remove_guest=remove_guest, fact=fact,
+                              removing_extras=removing_extras, confirm=lambda home, user=None: home)
+        except DosplexError as error:
+            failure = hint(str(error))
+        except Exception as error:
+            failure = hint(plain_error(error)) if isinstance(error, subprocess.TimeoutExpired) else \
+                'unexpected %s: %s' % (type(error).__name__, hint(str(error)))
+        finally:
+            progress.stop()
+        notes = setup_notes(catcher.sayings, SETUP_UNINSTALL_DROPPED)
+        if failure is not None:
+            return {'ok': False, 'error': failure, 'notes': notes}
+        closing = progress.last and {'done': progress.last['of'], 'of': progress.last['of'], 'text': 'Finishing up'}
+        if closing and closing != progress.last:
+            self.send({'progress': closing})
+        try:
+            installed = setup_installed(env)
+        except Exception:
+            installed = None
+        return {'ok': True, 'result': {'notes': notes, 'installed': installed}}
+
+    def change_autostart(self, env, options):
+        """After the install: the start at boot, when the person wants it other than it is. Only this part failing
+        leaves the install a success, with a note."""
+        wanted = options.get('autostart')
+        if not isinstance(wanted, bool):
+            return
+        state = read_state(env) or {}
+        if wanted == bool(state.get('autostart')):
+            return
+        try:
+            cmd_autostart(env, argparse.Namespace(mode='on' if wanted else 'off', experimental=True))
+        except Exception as error:
+            text = hint(plain_error(error)) if isinstance(error, subprocess.TimeoutExpired) else hint(str(error))
+            print('DosPlex is installed, but starting at boot could not be turned %s: %s'
+                  % ('on' if wanted else 'off', text))
+
+
+def cmd_setup_backend(env, args):
+    env.require_root()
+    # Standard output belongs to the protocol. Keep a private copy of it, and point descriptor 1 and sys.stdout at
+    # standard error, so that nothing a reused function prints, and no program it starts, can write into the stream.
+    saved_fd = os.dup(1)
+    out = os.fdopen(os.dup(saved_fd), 'w', encoding='utf-8')
+    saved_stdout = sys.stdout
+    os.dup2(2, 1)
+    sys.stdout = sys.stderr
+    backend = SetupBackend(str(env.sysroot), out)
+    handlers = {'describe': backend.describe, 'install': backend.install, 'uninstall': backend.uninstall}
+    try:
+        backend.send({'hello': {'protocol': SETUP_PROTOCOL, 'program': CLI_VERSION}})
+        for raw in sys.stdin.buffer:
+            line = raw.decode('utf-8', 'replace').strip()
+            if not line:
+                continue
+            try:
+                request = json.loads(line)
+                if not isinstance(request, dict):
+                    raise ValueError
+            except (ValueError, RecursionError):
+                backend.send({'ok': False, 'error': 'That was not a request. Send one JSON object on one line.'})
+                continue
+            op = request.get('op')
+            handler = handlers.get(op) if isinstance(op, str) else None
+            if handler is None:
+                backend.send({'ok': False, 'error': 'This request is not known: %s.' % (op if isinstance(op, str) else 'no op')})
+                continue
+            try:
+                answer = handler(request)
+            except DosplexError as error:
+                answer = {'ok': False, 'error': hint(str(error))}
+            except Exception as error:
+                answer = {'ok': False, 'error': hint(plain_error(error)) if isinstance(error, subprocess.TimeoutExpired)
+                          else 'unexpected %s: %s' % (type(error).__name__, hint(str(error)))}
+            if op in ('install', 'uninstall') and answer.get('ok') is False:
+                answer.setdefault('notes', [])
+            backend.send(answer)
+    except BrokenPipeError:
+        pass                        # the window is gone
+    finally:
+        try:
+            out.close()
+        except OSError:
+            pass
+        os.dup2(saved_fd, 1)
+        os.close(saved_fd)
+        sys.stdout = saved_stdout
+    return 0
+
+
+# ---------------------------------------------------------------------------------------------------
 # Command line
 # ---------------------------------------------------------------------------------------------------
 
@@ -8107,7 +9696,7 @@ def build_parser():
             command.add_argument('--output-mode', nargs=3, type=int, metavar=('W', 'H', 'HZ'),
                                  help='physical display mode to use while DosPlex runs, e.g. 3840 2160 60')
         if 'user' in flags:
-            command.add_argument('--main-user', default=MAIN_USER, help=argparse.SUPPRESS)
+            command.add_argument('--main-user', default=None, help=argparse.SUPPRESS)
         return command
 
     install = add('install', 'verify a bundle or a signed release, install it and create Guest (does not start DosPlex)',
@@ -8125,6 +9714,9 @@ def build_parser():
     starting.add_argument('--start', action='store_true', help='start DosPlex right after the install')
     starting.add_argument('--no-start', action='store_true',
                           help='install only (this is the default now; kept so that earlier commands still work)')
+    install.add_argument('--no-library', action='store_true',
+                         help='a first install leaves the shared game library off (it is on after a first install; '
+                         'an install over an install keeps it as it was)')
     install.add_argument('--adopt-guest-strip-groups', action='store_true',
                          help='adopt an existing guest account that an older installer put into the audio, input, '
                          'seat, video or render group, by removing exactly those memberships (journaled; uninstall '
@@ -8133,11 +9725,19 @@ def build_parser():
                 flags=('untested', 'controllers', 'mode'))
     start.add_argument('--layout', choices=LAYOUTS, metavar='|'.join(LAYOUTS),
                        help='how the screen starts: single is Main on the full screen (default: vertical, two splits)')
+    start.add_argument('--quadplex', action='store_true',
+                       help='experimental: four players, one in each quadrant of the screen (Main, Guest and two more '
+                       'accounts, guest2 and guest3)')
     start.add_argument('--boot', action='store_true',
                        help='what the boot unit runs: Main alone on the full screen; waits up to five minutes for Steam, '
                        'never leaves Desktop mode, and leaves stock Steam running when it cannot start')
     start.add_argument('--keep-on-failure', action='store_true', help=argparse.SUPPRESS)
-    add('stop', 'stop DosPlex and give Steam back')
+    players = add('players', 'show the four accounts (Main, Guest, player 3, player 4), or change them with: set KEY=NAME ...')
+    players.add_argument('words', nargs='*', metavar='set KEY=NAME',
+                         help='keys: main, guest, player3, player4 (the file is %s)' % PLAYERS_CONF)
+    stop = add('stop', 'stop DosPlex and give Steam back')
+    stop.add_argument('--to-desktop', action='store_true',
+                      help="afterwards switch SteamOS to Desktop mode for the main player, whichever mode DosPlex started from")
     boot = add('autostart', 'start DosPlex at every boot (experimental; off after an install); a start that fails leaves '
                'stock Steam')
     boot.add_argument('mode', choices=('on', 'off', 'status'), help='on writes the boot unit, off removes it')
@@ -8163,14 +9763,14 @@ def build_parser():
     back.add_argument('--no-restart', action='store_true',
                       help='leave a running DosPlex on the release it started with until you stop and start it')
     back.add_argument('--sample-seconds', type=sample_seconds, default=SAMPLE_SECONDS, help=argparse.SUPPRESS)
-    library = add('library', 'the shared game library: games that both accounts play from one copy (experimental)')
+    library = add('library', 'the shared game library: games that both accounts play from one copy')
     actions = library.add_subparsers(dest='action', metavar='ACTION')
     actions.required = True
     on = actions.add_parser('on', parents=[common], help='turn the shared game library on',
                             description='turn the shared game library on: make the store, add the boot unit')
     on.add_argument('--root', metavar='PATH', help='where the store lives (default: %s)' % GAME_STORE_ROOT)
     on.add_argument('--experimental', action='store_true',
-                    help='say that you know the shared game library is experimental; it is not turned on without this')
+                    help='no effect (kept so that earlier instructions still work); the shared game library needs no flag')
     actions.add_parser('off', parents=[common], help='give every shared game back at the next restart',
                        description='mark the shared game library as leaving; the next slot gives every game back')
     forget = actions.add_parser('forget', parents=[common], help='take a disk that will not come back off the list',
@@ -8207,7 +9807,14 @@ def build_parser():
     shown.add_argument('--json', action='store_true', help='machine-readable output (the tool\'s own)')
     uninstall = add('uninstall', 'stop DosPlex and remove it')
     uninstall.add_argument('--remove-guest', action='store_true',
-                           help="also remove Guest's account and home (asks you to type the path)")
+                           help="also remove Guest's account and home, and the extra QuadPlex accounts DosPlex made "
+                                "(asks you to type each path)")
+    uninstall.add_argument('--remove-extra-accounts', action='store_true',
+                           help='remove only the extra QuadPlex accounts DosPlex made and keep Guest (asks you to type '
+                                'each path). Without either flag, a terminal is asked which accounts to remove')
+    uninstall.add_argument('--give-games-back', action='store_true',
+                           help='with the shared game library on: give every shared game back to its account first, '
+                                'without asking')
     uninstall.add_argument('--yes', action='store_true', help=argparse.SUPPRESS)
     add('version', 'show the program and release versions')
     check = add('preflight', 'check this device (and optionally a bundle or a signed release) without changing anything',
@@ -8222,6 +9829,8 @@ def build_parser():
     control.add_argument('words', nargs=argparse.REMAINDER, metavar='ACTION [ARGUMENT...]')
     runner = sub.add_parser('_control_op', parents=[common])
     runner.add_argument('op_id')
+    add('setup-backend', 'the engine of the visual installer: JSON requests on standard input, answers on standard '
+        'output (not for typing)')
     worker = sub.add_parser('_worker', parents=[common])
     worker.add_argument('op')
     worker.add_argument('options')
@@ -8230,7 +9839,7 @@ def build_parser():
 
 COMMANDS = {'install': cmd_install, 'start': cmd_start, 'stop': cmd_stop, 'status': cmd_status,
             'update': cmd_update, 'rollback': cmd_rollback, 'repair': cmd_repair, 'uninstall': cmd_uninstall, 'version': cmd_version, 'preflight': cmd_preflight,
-            'library': cmd_library, 'autostart': cmd_autostart, 'entry': cmd_entry, '_worker': cmd_worker, '_control_op': cmd_control_op}
+            'library': cmd_library, 'players': cmd_players, 'autostart': cmd_autostart, 'entry': cmd_entry, 'setup-backend': cmd_setup_backend, '_worker': cmd_worker, '_control_op': cmd_control_op}
 
 
 def split_control(argv):

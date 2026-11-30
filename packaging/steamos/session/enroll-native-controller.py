@@ -55,7 +55,7 @@ def saved_target(key,directory=None):
         if not stat.S_ISREG(meta.st_mode) or meta.st_uid!=os.geteuid() or meta.st_mode&0o022 or meta.st_size>65536:return None
         target=json.loads(((directory or PREFERENCES)/(key+'.json')).read_text()).get('target')
     except (OSError,ValueError,AttributeError):return None
-    return target if target in ('main','guest','unassigned') else None
+    return target if target in ('main','guest','player3','player4','unassigned') else None
 
 
 def check_capacity(tx,specs,token):
@@ -139,7 +139,8 @@ def enroll_locked(root,hid,sysroot=Path('/sys')):
             if meta.st_uid or not stat.S_ISSOCK(meta.st_mode):raise RuntimeError('untrusted capture socket')
             path.unlink()
         start(tx['native_capture_router_unit'],'native-capture-router.py',['--root',str(root)],SERVICE_RESTART)
-    print(json.dumps(dict(enrolled=instance,name=entry['name'],target=saved_target(key) or entry['default_target'],id=key)))
+    result=dict(enrolled=instance,name=entry['name'],target=saved_target(key) or entry['default_target'],id=key)
+    print(json.dumps(result));return result
 
 
 if __name__=='__main__':

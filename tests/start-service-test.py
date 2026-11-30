@@ -249,6 +249,59 @@ class ServiceProcessTests(unittest.TestCase):
         value = json.loads(raw)
         self.assertEqual(value['code'], 'bad-request')
 
+    def test_desktop_runs_exactly_the_fixed_stop_command_and_relays_its_answer(self):
+        self.start_service(peer_uid=self.allowed)
+        self.wait_for_ready()
+        raw = client_request(self.sock, b'desktop\n')
+        value = json.loads(raw)
+        self.assertTrue(value['ok'])
+        self.assertEqual(value['code'], 'started')
+        self.assertEqual(self.record.read_text(), "['control', 'stop', '--to-desktop']")
+        env = eval(self.envfile.read_text())
+        for key, _ in env:
+            self.assertIn(key, ('PATH', 'LC_CTYPE'), 'unexpected env var: %r' % key)
+
+    def test_near_misses_of_desktop_and_the_other_words_are_refused(self):
+        self.start_service(peer_uid=self.allowed)
+        self.wait_for_ready()
+        for payload in (b'desktop', b'desktop \n', b'desktop\r\n', b'Desktop\n', b'desktop\nstart\n', b'desktop\n\n',
+                        b'stop\n', b'stop --to-desktop\n', b'desktop --x\n', b'start\ndesktop\n'):
+            with self.subTest(payload=payload):
+                value = json.loads(client_request(self.sock, payload))
+                self.assertFalse(value['ok'])
+                self.assertEqual(value['code'], 'bad-request')
+                self.assertFalse(self.record.exists(), 'the stand-in must not run')
+
+    def test_start_still_runs_the_start_command_after_a_desktop_request(self):
+        self.start_service(peer_uid=self.allowed)
+        self.wait_for_ready()
+        client_request(self.sock, b'desktop\n')
+        self.assertEqual(self.record.read_text(), "['control', 'stop', '--to-desktop']")
+        client_request(self.sock, b'start\n')
+        self.assertEqual(self.record.read_text(), "['control', 'start']")
+
+    def test_desktop_failures_are_said_as_failures_of_the_desktop_command(self):
+        standin = make_standin(self.tmp, 'print("not json at all")\n')
+        self.config.write_text(json.dumps({'uid': self.allowed, 'program': str(standin)}))
+        self.start_service(peer_uid=self.allowed)
+        self.wait_for_ready()
+        value = json.loads(client_request(self.sock, b'desktop\n'))
+        self.assertEqual((value['ok'], value['code']), (False, 'failed'))
+        self.assertIn('desktop command', value['message'])
+
+    def test_a_caller_that_is_not_the_trusted_account_is_refused_for_desktop_too(self):
+        for uid in (9999, 0):
+            with self.subTest(uid=uid):
+                self.start_service(peer_uid=uid)
+                self.wait_for_ready()
+                value = json.loads(client_request(self.sock, b'desktop\n'))
+                self.assertEqual((value['ok'], value['code']), (False, 'refused'))
+                self.assertFalse(self.record.exists(), 'the stand-in must not run')
+                self.proc.terminate()
+                self.proc.wait(timeout=5)
+                self.listener.close()
+                self.sock.unlink()
+
     def test_silent_client_does_not_block(self):
         self.start_service(peer_uid=self.allowed)
         self.wait_for_ready()
@@ -429,6 +482,24 @@ class ClientTests(unittest.TestCase):
         proc = self.run_client(self.sock)
         self.assertEqual(proc.returncode, 0)
         self.assertIn('already running', proc.stdout)
+        thread.join(timeout=5)
+
+    def test_a_second_launch_during_a_start_shows_no_window(self):
+        answer = json.dumps({'api': 1, 'ok': False, 'code': 'already-running',
+                             'message': 'DosPlex is already starting.', 'data': {}})
+        thread = threading.Thread(target=self.respond, args=(answer,), daemon=True)
+        thread.start()
+        with tempfile.TemporaryDirectory() as tools:
+            marker = Path(tools) / 'shown'
+            fake = Path(tools) / 'kdialog'
+            fake.write_text('#!/bin/sh\ntouch %s\n' % marker)
+            fake.chmod(0o755)
+            proc = subprocess.run([sys.executable, str(CLIENT_PATH), '--socket', str(self.sock)],
+                                  capture_output=True, text=True, timeout=15,
+                                  env={'PATH': tools + ':/usr/bin:/bin'})
+            self.assertFalse(marker.exists(), 'a window was shown')
+        self.assertEqual(proc.returncode, 0)
+        self.assertIn('DosPlex is already starting.', proc.stdout)
         thread.join(timeout=5)
 
     def test_refused(self):

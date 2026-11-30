@@ -6,8 +6,8 @@ set -euo pipefail
 side="${1:-}"
 owner="${2:-}"
 
-if [[ ( "$side" != "left" && "$side" != "right" ) || -z "$owner" ]]; then
-  echo "usage: $0 <left|right> <owner>" >&2
+if [[ ( "$side" != "left" && "$side" != "right" && "$side" != "side3" && "$side" != "side4" ) || -z "$owner" ]]; then
+  echo "usage: $0 <left|right|side3|side4> <owner>" >&2
   exit 1
 fi
 
@@ -69,7 +69,68 @@ fi
 # Main talks to the shared DosPlex PipeWire server. Guest never does: it gets its
 # own restricted endpoint (one output, one microphone) as a Unix socket, and
 # without one it has no audio rather than the shared server.
-if [[ "${DOSPLEX_SIDE_ROLE:-primary}" == "guest" ]]; then
+# QuadPlex (experimental): side3 and side4 get their own endpoint like Guest's (DOSPLEX_GUEST_AUDIO_SERVER, set by
+# the session when <trial>/audio-<side> is enrolled). Only without a socket there do they get the silent server below.
+silent_audio=0
+if [[ "$side" == "side3" || "$side" == "side4" ]]; then
+    case "${DOSPLEX_GUEST_AUDIO_SERVER:-}" in
+        unix:/*) [[ -S "${DOSPLEX_GUEST_AUDIO_SERVER#unix:}" ]] || silent_audio=1 ;;
+        *) silent_audio=1 ;;
+    esac
+fi
+if (( silent_audio )); then
+    # Fallback: no endpoint. Steam aborts without a Pulse server
+    # (pa_operation_get_state on a failed connection), so the side gets a private, silent one in its own
+    # runtime directory: PipeWire with one null sink and no device monitors, its Pulse server with
+    # module loading refused, and WirePlumber's policy profile to link streams to that sink.
+    unset PULSE_SERVER PULSE_SOURCE PULSE_SINK
+    silent="$XDG_RUNTIME_DIR/dosplex-silent-audio"
+    mkdir -p "$silent/config" "$silent/state" && chmod 0700 "$silent"
+    cat > "$silent/config/pipewire.conf" <<'PWCONF'
+context.properties = { core.daemon = true core.name = pipewire-0 }
+context.spa-libs = { audio.convert.* = audioconvert/libspa-audioconvert support.* = support/libspa-support }
+context.modules = [
+    { name = libpipewire-module-protocol-native }
+    { name = libpipewire-module-metadata }
+    { name = libpipewire-module-spa-node-factory }
+    { name = libpipewire-module-client-node }
+    { name = libpipewire-module-adapter }
+    { name = libpipewire-module-link-factory }
+    { name = libpipewire-module-session-manager flags = [ ifexists nofail ] }
+    { name = libpipewire-module-access }
+]
+context.objects = [
+    { factory = spa-node-factory args = { factory.name = support.node.driver node.name = Dummy-Driver priority.driver = 20000 } }
+    { factory = adapter args = { factory.name = support.null-audio-sink node.name = dosplex_silent
+        node.description = "DosPlex (no sound in QuadPlex yet)" media.class = Audio/Sink
+        object.linger = true audio.position = [ FL FR ] } }
+]
+PWCONF
+    cat > "$silent/config/pipewire-pulse.conf" <<'PWCONF'
+context.properties = { }
+context.spa-libs = { audio.convert.* = audioconvert/libspa-audioconvert support.* = support/libspa-support }
+context.modules = [
+    { name = libpipewire-module-protocol-native }
+    { name = libpipewire-module-client-node }
+    { name = libpipewire-module-adapter }
+    { name = libpipewire-module-metadata }
+    { name = libpipewire-module-protocol-pulse args = { } }
+]
+pulse.properties = { server.address = [ "unix:native" ] pulse.allow-module-loading = false }
+PWCONF
+    silent_env=(env -u PULSE_SERVER -u DBUS_SESSION_BUS_ADDRESS XDG_RUNTIME_DIR="$silent" PIPEWIRE_RUNTIME_DIR="$silent"
+                XDG_CONFIG_HOME="$silent/config" XDG_STATE_HOME="$silent/state")
+    "${silent_env[@]}" pipewire -c "$silent/config/pipewire.conf" >/dev/null 2>&1 &
+    for ((attempt=0; attempt<200; attempt++)); do [[ -S "$silent/pipewire-0" ]] && break; sleep .05; done
+    "${silent_env[@]}" pipewire-pulse -c "$silent/config/pipewire-pulse.conf" >/dev/null 2>&1 &
+    "${silent_env[@]}" wireplumber --profile policy >/dev/null 2>&1 &
+    for ((attempt=0; attempt<200; attempt++)); do [[ -S "$silent/pulse/native" ]] && break; sleep .05; done
+    if [[ -S "$silent/pulse/native" ]]; then
+        export PULSE_SERVER="unix:$silent/pulse/native" PULSE_SINK=dosplex_silent
+    else
+        echo "DosPlex: the silent audio server of $side did not start; Steam may not run" >&2
+    fi
+elif [[ "${DOSPLEX_SIDE_ROLE:-primary}" == "guest" || "$side" == "side3" || "$side" == "side4" ]]; then
     unset PULSE_SERVER
     case "${DOSPLEX_GUEST_AUDIO_SERVER:-}" in
         unix:/*) export PULSE_SERVER="$DOSPLEX_GUEST_AUDIO_SERVER" ;;
@@ -82,8 +143,10 @@ else
     export PULSE_SERVER="${DOSPLEX_AUDIO_SERVER:-127.0.0.1}"
     export PULSE_SOURCE="dosplex_${side}_mic.monitor"
 fi
-export PULSE_SINK="dosplex_${side}"
-export PULSE_PROP="${PULSE_PROP:+$PULSE_PROP }dosplex.side=${side}"
+if (( ! silent_audio )); then
+    export PULSE_SINK="dosplex_${side}"
+    export PULSE_PROP="${PULSE_PROP:+$PULSE_PROP }dosplex.side=${side}"
+fi
 
 # The standard Wayland socket name for Steam containers, unless a nested
 # compositor wrapper already selected a side-specific socket.
@@ -497,14 +560,20 @@ prepare_desktop_profile() {
     echo "DosPlex: the desktop configuration root must be an absolute path: $desktop_root" >&2; return 1;
   }
   mkdir -p "$(dirname "$desktop_root")"
-  mkdir -p -m 700 "$desktop_root" "$desktop_root/config" "$desktop_root/data"
-  for dir in "$desktop_root" "$desktop_root/config" "$desktop_root/data"; do
+  mkdir -p -m 700 "$desktop_root" "$desktop_root/config" "$desktop_root/data" "$desktop_root/state"
+  for dir in "$desktop_root" "$desktop_root/config" "$desktop_root/data" "$desktop_root/state"; do
     [[ -d "$dir" && -O "$dir" ]] || { echo "DosPlex: $dir is not a directory of this user" >&2; return 1; }
     chmod 700 "$dir"
   done
   # Only the defaults are fresh at every launch: XDG_CONFIG_DIRS holds the desktop essentials and nothing else.
   export XDG_CONFIG_HOME="$desktop_root/config"
   export XDG_DATA_HOME="$desktop_root/data"
+  # KDE keeps the current activity below the state folder. Left at the player's own, the desktop in DosPlex
+  # overwrote the one of SteamOS's desktop and that desktop then showed no icons.
+  export XDG_STATE_HOME="$desktop_root/state"
+  if [[ "$(/usr/bin/python3 "$desktop_helper" repair-activity "$home_dir" 2>/dev/null)" == changed ]]; then
+    echo "KDE's current desktop activity was reset for $(id -un) (the desktop inside an older DosPlex had overwritten it)." >&2
+  fi
   export XDG_CONFIG_DIRS="$XDG_RUNTIME_DIR/desktop-defaults"
   mkdir -p "$XDG_CONFIG_DIRS/autostart"
   ln -sfn /etc/xdg/menus "$XDG_CONFIG_DIRS/menus"
@@ -580,7 +649,7 @@ RETURN
   {
     echo "[$(date -Is)] side=$side owner=$owner payload=desktop"
     echo "desktop output=${DOSPLEX_OUTPUT_WIDTH:-unknown}x${DOSPLEX_OUTPUT_HEIGHT:-unknown} scale=$desktop_scale reason=$desktop_scale_reason"
-    echo "desktop config=$XDG_CONFIG_HOME data=$XDG_DATA_HOME"
+    echo "desktop config=$XDG_CONFIG_HOME data=$XDG_DATA_HOME state=$XDG_STATE_HOME"
     echo "desktop scale report: $desktop_scale_report"
   } >> "${DOSPLEX_LAUNCH_LOG:-${workspace_root}/launch.log}" 2>&1 || true
   cat > "$XDG_RUNTIME_DIR/desktop-bin/kwin_wayland_wrapper" <<WRAPPER

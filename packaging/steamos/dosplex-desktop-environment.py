@@ -19,11 +19,15 @@
     dosplex-desktop-environment.py osk-script SCRIPTS_DIR
         Install the KWin script that fits Steam's on-screen keyboard to the side, below SCRIPTS_DIR
         (the kwin/scripts directory of the side's XDG_DATA_HOME).
+    dosplex-desktop-environment.py repair-activity HOME
+        Put right the current activity that KDE's activity manager keeps in HOME/.local/state when an older
+        DosPlex let its desktop overwrite it. Prints "changed" when it changed the file, else nothing.
 """
 import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import sys
 import tempfile
 import time
@@ -360,8 +364,81 @@ def install_osk_script(scripts_dir):
     return update_file(base / 'contents/code/main.js', lambda _: OSK_SCRIPT) or changed
 
 
+ACTIVITY_LIMIT = 64 * 1024
+
+
+def read_private_file(directory, parts):
+    """The bytes and the stat of the regular file below directory named by parts, or None. A link anywhere on the
+    way, a file of another account, an unreadable file and one above 64 KiB all give None."""
+    path = Path(directory)
+    for part in parts[:-1]:
+        path = path / part
+        info = os.lstat(path)
+        if not stat.S_ISDIR(info.st_mode):
+            return None
+    path = path / parts[-1]
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    with os.fdopen(descriptor, 'rb') as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_size > ACTIVITY_LIMIT:
+            return None
+        data = stream.read(ACTIVITY_LIMIT + 1)
+    return None if len(data) > ACTIVITY_LIMIT else (data, info)
+
+
+def ini_section_keys(lines, group):
+    """(number, key, value) of each key=value line in the [group] sections of lines (bytes)."""
+    found, inside = [], False
+    for number, line in enumerate(lines):
+        stripped = line.strip()
+        if stripped.startswith(b'['):
+            inside = stripped == b'[' + group + b']'
+        elif inside and b'=' in stripped and not stripped.startswith((b'#', b';')):
+            key, _, value = stripped.partition(b'=')
+            found.append((number, key.strip(), value.strip()))
+    return found
+
+
+def repair_activity(home):
+    """Reset the current activity of KDE's activity manager in home when it is not one of the activities of the
+    real configuration. Returns True when the file was changed. Never raises."""
+    try:
+        home = Path(home)
+        config = read_private_file(home, ['.config', 'kactivitymanagerdrc'])
+        state = read_private_file(home, ['.local', 'state', 'kactivitymanagerdstaterc'])
+        if config is None or state is None:
+            return False
+        real = {key for _, key, _ in ini_section_keys(config[0].split(b'\n'), b'activities')}
+        data, info = state
+        lines = data.split(b'\n')
+        current = [entry for entry in ini_section_keys(lines, b'main') if entry[1] == b'currentActivity']
+        if not current or any(value in real for _, _, value in current):
+            return False
+        if len(real) == 1:
+            replaced = {number: b'currentActivity=' + next(iter(real)) for number, _, _ in current}
+            lines = [replaced.get(number, line) for number, line in enumerate(lines)]
+        else:
+            drop = {number for number, _, _ in current}
+            lines = [line for number, line in enumerate(lines) if number not in drop]
+        folder = home / '.local' / 'state'
+        descriptor, temporary = tempfile.mkstemp(prefix='.kactivitymanagerdstaterc.', dir=folder)
+        try:
+            with os.fdopen(descriptor, 'wb') as stream:
+                os.fchmod(stream.fileno(), stat.S_IMODE(info.st_mode))
+                stream.write(b'\n'.join(lines))
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, folder / 'kactivitymanagerdstaterc')
+        finally:
+            if os.path.exists(temporary):
+                os.unlink(temporary)
+        return True
+    except Exception:
+        return False
+
+
 USAGE = ('usage: dosplex-desktop-environment.py PID | scale WIDTH HEIGHT PREFERENCE_FILE | '
-         'set-key FILE GROUP KEY VALUE | set-var FILE NAME VALUE | osk-rule FILE | osk-script SCRIPTS_DIR\n')
+         'set-key FILE GROUP KEY VALUE | set-var FILE NAME VALUE | osk-rule FILE | osk-script SCRIPTS_DIR | repair-activity HOME\n')
 
 
 def cli(arguments):
@@ -380,6 +457,9 @@ def cli(arguments):
             update_file(rest[0], merge_osk_rule)
         elif command == 'osk-script' and len(rest) == 1:
             install_osk_script(rest[0])
+        elif command == 'repair-activity' and len(rest) == 1:
+            if repair_activity(rest[0]):
+                sys.stdout.write('changed\n')
         else:
             sys.stderr.write(USAGE)
             return 2

@@ -77,6 +77,15 @@ class DisplayState(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.contract(entry, "sideways")
 
+    def test_quadplex_layouts_are_valid(self):
+        # A player 3 or player 4 full screen was refused here, so no supervisor could read the state and the other
+        # sides were never frozen (Steam Deck, 2026-11-28).
+        entry = {"width": 1920, "height": 1080}
+        for layout in ("quad", "player3", "player4"):
+            for reader in (display_state.read_configuration, display_state.read_contract):
+                self.read(entry, layout, reader)
+            self.assertEqual(self.contract(entry, layout)["live"]["layout"], layout)
+
     def test_contract_version_two_is_declared_by_the_integer_two_only(self):
         entry = {"width": 960, "height": 1080}
         self.assertEqual(self.contract(entry, contract_version=2)["version"], 2)

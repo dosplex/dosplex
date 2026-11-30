@@ -7,7 +7,7 @@ The first line says whose menu it is, for example **DosPlex · Main**.
 | **Display** | Picture size, frame-rate counter, brightness |
 | **Devices** | Who has which controller, mouse and keyboard |
 | **Audio** | Where your sound goes, which microphone is yours |
-| **Session** | Reset your side. *Main only:* layout, power, **Turn off DosPlex** |
+| **Session** | Reset your side. *Main only:* layout (with **Quad** in [QuadPlex](17-experimental.md)), power, **Turn off DosPlex** |
 
 ## Open the menu
 
@@ -34,7 +34,7 @@ Move with the D-pad or a stick. <kbd>A / Cross</kbd> selects. <kbd>B / Circle</k
 ## Whose menu is it
 
 - Each menu controls its own side. Main also has layout and session controls. Actions that affect both ask first.
-- One menu is open at a time. Main's replaces Guest's and cancels what Guest was about to confirm. Guest cannot open it while Main's is open.
+- One menu is open at a time. Main's replaces Guest's and cancels what Guest was about to confirm. Guest cannot open it while Main's is open. A player who asks while another player's menu is open sees a short note on their own part of the screen that says so.
 - In Full screen only Main has a menu. In Guest full screen both do.
 
 More: [the user guide](../user-guide.md#open-your-menu).

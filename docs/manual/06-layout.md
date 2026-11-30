@@ -9,6 +9,8 @@ Only Main changes the layout. Open Main's menu, go to **Session** and use the ro
 | **Full screen** | Main has the whole screen. Main decides what happens to Guest. |
 | **Guest full screen** | Guest has the whole screen. Main goes to Standby. |
 
+In [QuadPlex](17-experimental.md) the row also has **Quad** and a full screen for each of the four players.
+
 The row under it says which part is Main's: **Main left**, **Main right**, **Main top** or **Main bottom**. In a split both sessions always run.
 
 ## Full screen
